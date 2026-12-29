@@ -1,0 +1,137 @@
+/// Talking to `ffprobe` and `ffmpeg`.
+namespace snipsilence
+
+/// A message for the user.
+pub struct Failure { pub message: str }
+
+/// What the input file holds.
+@derive(Copy)
+pub struct Media {
+    /// Frames per second as a fraction; `0/1` without video.
+    pub num: u64,
+    pub den: u64,
+    pub video_seconds: f64,
+    pub hdr: bool,
+    pub has_audio: bool,
+}
+
+pub fn Media.has_video(m: Media) -> bool { m.num > 0 }
+
+priv fn field(v: std.json.Value, name: str) -> str {
+    if v.get_view(name) is .Some(f) { return f.as_str() ?? "" }
+    ""
+}
+
+/// Parses `30000/1001`; `.None` for `0/0` and other rates no video has.
+pub fn parse_rate(text: str) -> Option<(u64, u64)> {
+    let parts = text.split("/")
+    if parts.len() != 2 { return .None }
+    let num = std.num.parse_u64(parts[0]) ?? 0
+    let den = std.num.parse_u64(parts[1]) ?? 0
+    if num == 0 || den == 0 || num / den > 240 || num < den { return .None }
+    .Some((num, den))
+}
+
+/// Reads the output of `ffprobe -of json`.
+pub fn parse_probe(text: str) -> Media fails { Failure } {
+    let m = Media { num: 0, den: 1, video_seconds: 0.0, hdr: false, has_audio: false }
+    let root = try { std.json.Value.parse(text)? } catch {
+        _ => fail Failure { message: "ffprobe gave an unexpected answer" },
+    }
+    let total = 0.0
+    if root.get_view("format") is .Some(f) { total = std.num.parse_f64(field(f, "duration")) ?? 0.0 }
+    let .Some(streams) = root.get_view("streams") else { return m }
+    for i in 0..streams.len() {
+        let .Some(s) = streams.at_view(i) else { continue }
+        let kind = field(s, "codec_type")
+        if kind == "audio" { m.has_audio = true }
+        if kind == "video" && !m.has_video() {
+            // Cover art of music files is a one-picture "video".
+            if s.get_view("disposition") is .Some(d) {
+                if d.get_view("attached_pic") is .Some(a) {
+                    if a.as_u64() == .Some(1) { continue }
+                }
+            }
+            let rate = parse_rate(field(s, "avg_frame_rate")) ?? (parse_rate(field(s, "r_frame_rate")) ?? (30, 1))
+            m.num = rate.0
+            m.den = rate.1
+            m.video_seconds = std.num.parse_f64(field(s, "duration")) ?? total
+            let transfer = field(s, "color_transfer")
+            m.hdr = transfer == "smpte2084" || transfer == "arib-std-b67"
+        }
+    }
+    m
+}
+
+/// Runs `program` and returns its standard output.
+pub fn run_tool(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => fail Failure { message: "could not start $program; is FFmpeg installed?" },
+        std.sys.Nonzero { output } => {
+            let lines = output.stderr.trim().lines()
+            let why = if lines.len() > 0 { lines[lines.len() - 1].clone() } else { "no reason given" }
+            fail Failure { message: "$program failed: $why" }
+        }
+    }
+    out.stdout.clone()
+}
+
+pub fn probe(path: str) -> Media needs { std.sys.Process } fails { Failure } {
+    let text = run_tool("ffprobe", [
+        "-v", "error", "-show_entries",
+        "format=duration:stream=codec_type,avg_frame_rate,r_frame_rate,duration,color_transfer:stream_disposition=attached_pic",
+        "-of", "json", "file:$path",
+    ])?
+    parse_probe(text)?
+}
+
+/// Decodes the first sound track to a 48 kHz stereo WAV that starts at time zero.
+pub fn extract_audio(path: str, wav: str) needs { std.sys.Process } fails { Failure } {
+    let _ = run_tool("ffmpeg", [
+        "-nostdin", "-v", "error", "-y", "-i", "file:$path", "-map", "0:a:0", "-vn",
+        "-af", "aresample=48000:async=1:first_pts=0", "-ac", "2", "-c:a", "pcm_f32le", "file:$wav",
+    ])?
+}
+
+/// A binary search over `spans[from..to]`. FFmpeg refuses long flat sums, and this is also faster.
+priv fn frame_test(spans: Vec<Span>, from: u64, to: u64) -> str {
+    if to - from == 1 { return "between(n,${spans[from].start},${spans[from].end - 1})" }
+    let middle = (from + to) / 2
+    "if(lt(n,${spans[middle].start}),${frame_test(spans, from, middle)},${frame_test(spans, middle, to)})"
+}
+
+/// The `select` filter that keeps `spans` (at least one) of a video with a fixed frame rate.
+pub fn video_filter(spans: Vec<Span>, num: u64, den: u64) -> str {
+    "fps=$num/$den:start_time=0,select='${frame_test(spans, 0, spans.len())}',setpts=N*$den/($num*TB)"
+}
+
+/// The files that take part in writing a video.
+pub struct Job {
+    pub input: str,
+    pub wav: str,
+    pub script: str,
+    pub out: str,
+}
+
+/// Joins the kept pictures of `j.input` with the finished sound in `j.wav`.
+pub fn write_video(j: Job, m: Media) needs { std.sys.Process } fails { Failure } {
+    let args: Vec<str> = [
+        "-nostdin", "-v", "error", "-y", "-i", "file:${j.input}", "-i", "file:${j.wav}",
+        "-map", "0:v:0", "-map", "1:a:0", "-/filter:v", j.script.clone(), "-r", "${m.num}/${m.den}",
+    ]
+    let codec: Vec<str> = if m.hdr {
+        ["-c:v", "libx265", "-crf", "20", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-x265-params", "log-level=error"]
+    } else {
+        ["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p"]
+    }
+    for a in codec { args.push(a.clone()) }
+    for a in ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "file:${j.out}"] { args.push(a.clone()) }
+    let _ = run_tool("ffmpeg", args)?
+}
+
+/// Encodes `wav` in the format that fits the name of `out`.
+pub fn write_audio(wav: str, out: str) needs { std.sys.Process } fails { Failure } {
+    let _ = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", "file:$wav", "-b:a", "192k", "file:$out"])?
+}

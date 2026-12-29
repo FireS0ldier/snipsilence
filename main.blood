@@ -1,0 +1,256 @@
+/// `snipsilence`: removes pauses from recordings and evens out their loudness.
+namespace snipsilence
+
+const VERSION: str = "0.1.0"
+
+const HELP: str = """
+snipsilence: removes pauses from speech recordings and sets their loudness
+
+Usage:
+  snipsilence [OPTIONS] INPUT
+
+INPUT is a video or sound file. The result is INPUT-snipsilence with the same
+ending, next to the input. The input itself is never changed.
+
+Options:
+  -o, --output FILE     name of the result
+  --pause SECONDS       shortest pause to remove (default 0.5)
+  --keep SECONDS        quiet time left on each side of speech (default 0.12)
+  --threshold DB        level below which it is quiet, such as -40
+                        (default: measured from the recording)
+  --loudness LUFS       target loudness (default -14)
+  --no-loudness         leave the loudness alone
+  --dry-run             only show what would be removed
+  --force               replace an existing result
+  --help, --version
+
+WAV files need no other program. Everything else needs FFmpeg 7 or newer.
+"""
+
+pub struct Settings {
+    pub input: str,
+    pub output: str,
+    pub pause: f64,
+    pub keep: f64,
+    pub threshold: Option<f64>,
+    pub loudness: Option<f64>,
+    pub dry_run: bool,
+    pub force: bool,
+}
+
+priv fn number(option: str, text: str, low: f64, high: f64) -> f64 fails { Failure } {
+    let v = std.num.parse_f64(text) ?? (high + 1.0)
+    if !(v >= low && v <= high) { fail Failure { message: "$option needs a number from $low to $high" } }
+    v
+}
+
+/// `talk.mp4` becomes `talk-snipsilence.mp4`.
+pub fn default_output(input: str) -> str {
+    let at = input.len()
+    let i = input.len()
+    while i > 0 {
+        i -= 1
+        if input.byte(i) == '/' { break }
+        if input.byte(i) == '.' && i > 0 && input.byte(i - 1) != '/' {
+            at = i
+            break
+        }
+    }
+    "${input[0..at]}-snipsilence${input[at..input.len()]}"
+}
+
+pub fn parse_args(args: Vec<str>) -> Settings fails { Failure } {
+    let s = Settings {
+        input: "", output: "", pause: 0.5, keep: 0.12, threshold: .None,
+        loudness: .Some(-14.0), dry_run: false, force: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        match a {
+            "--dry-run" => s.dry_run = true,
+            "--force" => s.force = true,
+            "--no-loudness" => s.loudness = .None,
+            "-o" | "--output" | "--pause" | "--keep" | "--threshold" | "--loudness" => {
+                i += 1
+                if i >= args.len() { fail Failure { message: "$a needs a value" } }
+                let v = args[i].clone()
+                match a {
+                    "--pause" => s.pause = number(a, v, 0.1, 60.0)?,
+                    "--keep" => s.keep = number(a, v, 0.0, 5.0)?,
+                    "--threshold" => s.threshold = .Some(number(a, v, -80.0, -5.0)?),
+                    "--loudness" => s.loudness = .Some(number(a, v, -40.0, -8.0)?),
+                    _ => s.output = v.clone(),
+                }
+            }
+            _ => {
+                if a.starts_with("-") { fail Failure { message: "unknown option $a; see snipsilence --help" } }
+                if !s.input.is_empty() { fail Failure { message: "one input at a time, please" } }
+                s.input = a.clone()
+            }
+        }
+        i += 1
+    }
+    if s.input.is_empty() { fail Failure { message: "no input; see snipsilence --help" } }
+    if s.output.is_empty() { s.output = default_output(s.input) }
+    s
+}
+
+priv fn is_wav(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".wav") }
+
+/// `83.46` seconds as `1:23.5`.
+pub fn clock(seconds: f64) -> str {
+    let tenths = std.f64.round(seconds * 10.0).to_u64()
+    let minutes = tenths / 600
+    let rest = tenths % 600
+    let zero = if rest < 100 { "0" } else { "" }
+    "$minutes:$zero${rest / 10}.${rest % 10}"
+}
+
+priv fn io_message(e: std.sys.IoError) -> str { "${e.path}: ${e.kind.message()}" }
+
+/// Edits the recording; `work` is an empty folder for temporary files.
+priv fn edit(s: Settings, work: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let media = Media { num: 0, den: 1, video_seconds: 0.0, hdr: false, has_audio: true }
+    let wav = s.input.clone()
+    let plain = is_wav(s.input)
+    if !plain {
+        media = probe(s.input)?
+        if !media.has_audio { fail Failure { message: "${s.input} has no sound" } }
+        wav = "$work/in.wav"
+        extract_audio(s.input, wav)?
+    }
+    let sound = {
+        let bytes = std.sys.Fs.read(wav)?
+        try { audio.decode_wav(bytes)? } catch {
+            _ => fail Failure { message: "${s.input}: not a mono or stereo WAV file that can be read" },
+        }
+    }
+    let rate = sound.sample_rate
+    let frames = sound.frames()
+    if frames == 0 || rate < 8000 { fail Failure { message: "${s.input} has no usable sound" } }
+
+    let measured = levels(sound.samples, rate)
+    let threshold = 0.0
+    if s.threshold is .Some(t) { threshold = t } else {
+        let .Some(t) = auto_threshold(measured) else {
+            fail Failure { message: "speech and background are too close to tell apart; set --threshold yourself" }
+        }
+        threshold = t
+    }
+    let windows = WINDOWS.to_f64()
+    let kept = keep_spans(measured, threshold, std.f64.round(s.pause * windows).to_u64(), std.f64.round(s.keep * windows).to_u64())
+    if kept.len() == 0 { fail Failure { message: "everything is quieter than ${std.f64.round(threshold)} dB; set a lower --threshold" } }
+
+    // Cut on whole video frames, so sound and picture can't drift apart.
+    let num = WINDOWS
+    let den: u64 = 1
+    if media.has_video() {
+        num = media.num
+        den = media.den
+        let seconds = std.f64.min(media.video_seconds, frames.to_f64() / rate.to_f64())
+        let total = std.f64.floor(seconds * num.to_f64() / den.to_f64()).to_u64()
+        kept = to_frames(kept, num, den, total)
+        if kept.len() == 0 { fail Failure { message: "nothing would be left of the video" } }
+    }
+    let parts: Vec<Span> = []
+    let after: u64 = 0
+    for k in kept {
+        let start = sample_at(k.start, num, den, rate)
+        let end = sample_at(k.end, num, den, rate)
+        if !media.has_video() { end = std.num.min(end, frames) }
+        if end > start {
+            parts.push(Span { start, end })
+            after += end - start
+        }
+    }
+
+    let before_s = frames.to_f64() / rate.to_f64()
+    let after_s = after.to_f64() / rate.to_f64()
+    if s.dry_run {
+        let last: u64 = 0
+        for p in parts {
+            if p.start > last { show_cut(last, p.start, rate)? }
+            last = p.end
+        }
+        if frames > last + rate.to_u64() / 20 { show_cut(last, frames, rate)? }
+    }
+    std.sys.Stdio.write_out("quiet below ${std.f64.round(threshold)} dB, ${parts.len()} parts kept, ${clock(before_s)} -> ${clock(after_s)}\n")?
+    if s.dry_run { return }
+
+    let done = audio.Buffer { sample_rate: rate, samples: cut(sound.samples, parts, rate) }
+    if s.loudness is .Some(target) { done = audio.master_buffer_lufs(done, target.to_f32(), -1.0) }
+    let result_wav = "$work/out.wav"
+    let encoded = try { audio.encode_wav_i24(done)? } catch {
+        _ => fail Failure { message: "the result is too long for a WAV file" },
+    }
+    std.sys.Fs.write(result_wav, encoded)?
+
+    if is_wav(s.output) {
+        std.sys.Fs.rename(result_wav, s.output)?
+    } else {
+        let base = std.path.file_name(s.output) ?? "result"
+        // The ending chooses the format; the fixed start keeps it apart from our own files.
+        let made = "$work/result-$base"
+        if media.has_video() {
+            let script = "$work/filter.txt"
+            std.sys.write_text(script, video_filter(kept, num, den))?
+            write_video(Job { input: s.input.clone(), wav: result_wav.clone(), script: script.clone(), out: made.clone() }, media)?
+        } else {
+            write_audio(result_wav, made)?
+        }
+        std.sys.Fs.rename(made, s.output)?
+    }
+    std.sys.Stdio.write_out("wrote ${s.output}\n")?
+}
+
+priv fn show_cut(from: u64, to: u64, rate: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let r = rate.to_f64()
+    std.sys.Stdio.write_out("  cut ${clock(from.to_f64() / r)} to ${clock(to.to_f64() / r)}\n")?
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    if args.len() == 0 || args.contains("--help") || args.contains("-h") {
+        std.sys.Stdio.write_out(HELP)?
+        return
+    }
+    if args.contains("--version") {
+        std.sys.Stdio.write_out("snipsilence $VERSION\n")?
+        return
+    }
+    let s = parse_args(args)?
+    if !std.sys.Fs.exists(s.input)? { fail Failure { message: "${s.input}: not found" } }
+    if std.sys.Fs.exists(s.output)? {
+        let same = std.path.resolve(s.input)? == std.path.resolve(s.output)?
+        if same { fail Failure { message: "input and result are the same file" } }
+        if !s.force && !s.dry_run { fail Failure { message: "${s.output} already exists; use --force to replace it" } }
+    }
+    let work = "${s.output}.tmp"
+    if std.sys.Fs.exists(work)? { fail Failure { message: "$work is in the way; delete it if no other run is using it" } }
+    std.sys.Fs.make_dir_all(work)?
+    let result = try {
+        edit(s, work)?
+        ""
+    } catch {
+        Failure { message } => message,
+        std.sys.IoError { kind, path } => io_message(std.sys.IoError { kind, path }),
+    }
+    std.sys.Fs.remove_tree(work)?
+    if !result.is_empty() { fail Failure { message: result.clone() } }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        run(std.os.args())?
+        0
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("snipsilence: $message")
+            1
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("snipsilence: ${io_message(std.sys.IoError { kind, path })}")
+            1
+        }
+    }
+}

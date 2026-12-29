@@ -1,0 +1,146 @@
+/// Finding pauses in speech.
+namespace snipsilence
+
+/// A part that stays, in units such as samples or video frames; `end` is exclusive.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn Span.len(s: Span) -> u64 { s.end - s.start }
+
+/// Windows per second used to measure level.
+pub const WINDOWS: u64 = 100
+
+priv fn to_db(power: f64) -> f64 {
+    if power <= 0.000000001 { return -90.0 }
+    10.0 * std.f64.log10(power)
+}
+
+/// Level of each 10 ms window of interleaved stereo `samples`, in dBFS (at least -90).
+pub fn levels(samples: [f32], sample_rate: u32) -> Vec<f64> {
+    let size = sample_rate.to_u64() / WINDOWS
+    let out: Vec<f64> = []
+    if size == 0 { return out }
+    let frames = samples.len() / 2
+    let at: u64 = 0
+    while at < frames {
+        let end = std.num.min(at + size, frames)
+        let sum = 0.0
+        for i in (at * 2)..(end * 2) {
+            let v = samples[i].to_f64()
+            sum += v * v
+        }
+        out.push(to_db(sum / ((end - at) * 2).to_f64()))
+        at = end
+    }
+    out
+}
+
+priv fn compare(a: f64, b: f64) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+/// A level between the background noise and the voice, or `.None` when the two are too close.
+pub fn auto_threshold(all: Vec<f64>) -> Option<f64> {
+    if all.len() < 10 { return .None }
+    let sorted = all.clone()
+    sorted.sort_by { a, b => compare(a, b) }
+    let floor = sorted[sorted.len() / 20]
+    let voice = sorted[sorted.len() * 9 / 10]
+    if voice < -60.0 || voice - floor < 12.0 { return .None }
+    .Some(std.f64.min(std.f64.max(floor + 8.0, voice - 30.0), voice - 10.0))
+}
+
+/// The windows to keep: everything louder than `threshold`, widened by `pad` windows on both
+/// sides. Gaps shorter than `min_pause` windows stay, and sounds shorter than 3 windows (clicks)
+/// don't count as speech.
+pub fn keep_spans(all: Vec<f64>, threshold: f64, min_pause: u64, pad: u64) -> Vec<Span> {
+    let loud: Vec<Span> = []
+    let i: u64 = 0
+    let n = all.len()
+    while i < n {
+        if all[i] <= threshold {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && all[i] > threshold { i += 1 }
+        loud.push(Span { start, end: i })
+    }
+    // Join across short gaps first, so that a syllable next to speech is never lost as a click.
+    let joined: Vec<Span> = []
+    for s in loud {
+        let count = joined.len()
+        if count > 0 && s.start - joined[count - 1].end < min_pause {
+            joined[count - 1] = Span { start: joined[count - 1].start, end: s.end }
+        } else {
+            joined.push(s)
+        }
+    }
+    let out: Vec<Span> = []
+    for s in joined {
+        if s.len() < 3 { continue }
+        let start = if s.start > pad { s.start - pad } else { 0 }
+        let end = std.num.min(s.end + pad, n)
+        let count = out.len()
+        if count > 0 && start <= out[count - 1].end {
+            out[count - 1] = Span { start: out[count - 1].start, end }
+        } else {
+            out.push(Span { start, end })
+        }
+    }
+    out
+}
+
+/// Moves window spans onto video frames of `num/den` frames per second, never cutting into a
+/// span, and joins spans that then touch.
+pub fn to_frames(spans: Vec<Span>, num: u64, den: u64, total: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for s in spans {
+        let start = s.start * num / (den * WINDOWS)
+        let end = std.num.min((s.end * num + den * WINDOWS - 1) / (den * WINDOWS), total)
+        if start >= end { continue }
+        let count = out.len()
+        if count > 0 && start <= out[count - 1].end {
+            out[count - 1] = Span { start: out[count - 1].start, end }
+        } else {
+            out.push(Span { start, end })
+        }
+    }
+    out
+}
+
+/// The sample at which unit `at` begins, for `num/den` units per second.
+pub fn sample_at(at: u64, num: u64, den: u64, sample_rate: u32) -> u64 {
+    (at * den * sample_rate.to_u64() + num / 2) / num
+}
+
+/// Copies the kept parts of interleaved stereo `samples`. Each cut fades over 5 ms on both sides
+/// to avoid clicks. Samples past the end are silent, which keeps sound and picture equally long.
+pub fn cut(samples: [f32], spans: Vec<Span>, sample_rate: u32) -> Vec<f32> {
+    let frames = samples.len() / 2
+    let fade = sample_rate.to_u64() / 200
+    let out: Vec<f32> = []
+    for s in spans {
+        let n = s.len()
+        let ramp = std.num.min(fade, n / 2)
+        for i in 0..n {
+            let gain = 1.0
+            if s.start > 0 && i < ramp { gain = (i.to_f64() + 0.5) / ramp.to_f64() }
+            if s.end < frames && n - i <= ramp { gain = ((n - i).to_f64() - 0.5) / ramp.to_f64() }
+            let at = s.start + i
+            if at < frames {
+                out.push((samples[at * 2].to_f64() * gain).to_f32())
+                out.push((samples[at * 2 + 1].to_f64() * gain).to_f32())
+            } else {
+                out.push(0.0)
+                out.push(0.0)
+            }
+        }
+    }
+    out
+}

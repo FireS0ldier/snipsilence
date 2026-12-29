@@ -1,0 +1,111 @@
+namespace snipsilence
+
+/// `loud` windows at -20 dB and `quiet` windows at -60 dB, alternating.
+priv fn pattern(parts: Vec<u64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let loud = false
+    for p in parts {
+        for _ in 0..p { out.push(if loud { -20.0 } else { -60.0 }) }
+        loud = !loud
+    }
+    out
+}
+
+test "pauses are removed and speech keeps its margin" {
+    let got = keep_spans(pattern([100, 200, 100, 200, 100]), -40.0, 50, 12)
+    assert got.len() == 2
+    assert got[0] == Span { start: 88, end: 312 }
+    assert got[1] == Span { start: 388, end: 612 }
+}
+
+test "short gaps stay" {
+    let got = keep_spans(pattern([0, 100, 49, 100]), -40.0, 50, 12)
+    assert got.len() == 1 && got[0] == Span { start: 0, end: 249 }
+}
+
+test "margins that meet become one part" {
+    let got = keep_spans(pattern([0, 100, 60, 100]), -40.0, 50, 40)
+    assert got.len() == 1
+}
+
+test "a click alone is not speech, a short word next to speech is" {
+    assert keep_spans(pattern([100, 2, 100]), -40.0, 50, 12).len() == 0
+    let got = keep_spans(pattern([100, 2, 10, 100]), -40.0, 50, 0)
+    assert got.len() == 1 && got[0].start == 100
+}
+
+test "threshold sits between noise and voice" {
+    let t = auto_threshold(pattern([300, 700]))
+    assert t is .Some(v) && v > -60.0 && v < -30.0
+    assert auto_threshold(pattern([1000])).is_none()
+    assert auto_threshold([]).is_none()
+}
+
+test "levels of silence and full scale" {
+    let quiet: Vec<f32> = Vec.filled(960, 0.0)
+    assert levels(quiet, 48000)[0] == -90.0
+    let full: Vec<f32> = Vec.filled(960, 1.0)
+    assert levels(full, 48000)[0] == 0.0
+}
+
+test "frames always cover the speech" (seed: u64, mut random: std.Tape) {
+    let start = random.pick(100000)
+    let len = 1 + random.pick(1000)
+    let got = to_frames([Span { start, end: start + len }], 30000, 1001, 1_000_000)
+    assert got.len() == 1
+    assert sample_at(got[0].start, 30000, 1001, 48000) <= start * 480 + 1
+    assert sample_at(got[0].end, 30000, 1001, 48000) + 1 >= (start + len) * 480
+}
+
+test "parts of a cut add up to the frame count" {
+    // 1000 single-frame cuts at 29.97 fps must not drift by even one sample overall.
+    let total: u64 = 0
+    for i in 0..1000 {
+        total += sample_at(i + 1, 30000, 1001, 48000) - sample_at(i, 30000, 1001, 48000)
+    }
+    assert total == sample_at(1000, 30000, 1001, 48000)
+}
+
+test "cutting fades at the seams only" {
+    let sound: Vec<f32> = Vec.filled(2000 * 2, 1.0)
+    let got = cut(sound, [Span { start: 0, end: 500 }, Span { start: 1000, end: 2000 }], 8000)
+    assert got.len() == 1500 * 2
+    assert got[0] == 1.0
+    assert got[499 * 2] < 0.1 && got[500 * 2] < 0.1
+    assert got[250 * 2] == 1.0
+    assert got[1499 * 2] == 1.0
+}
+
+test "sound shorter than the picture is filled with silence" {
+    let sound: Vec<f32> = Vec.filled(100 * 2, 1.0)
+    let got = cut(sound, [Span { start: 50, end: 150 }], 8000)
+    assert got.len() == 100 * 2 && got[199] == 0.0
+}
+
+test "probe output" {
+    let m = parse_probe("{\"streams\":[{\"codec_type\":\"video\",\"avg_frame_rate\":\"30000/1001\",\"duration\":\"12.5\",\"color_transfer\":\"arib-std-b67\",\"disposition\":{\"attached_pic\":0}},{\"codec_type\":\"audio\",\"avg_frame_rate\":\"0/0\"}],\"format\":{\"duration\":\"12.6\"}}")?
+    assert m.num == 30000 && m.den == 1001 && m.video_seconds == 12.5 && m.hdr && m.has_audio
+    let song = parse_probe("{\"streams\":[{\"codec_type\":\"audio\"},{\"codec_type\":\"video\",\"avg_frame_rate\":\"0/0\",\"disposition\":{\"attached_pic\":1}}]}")?
+    assert !song.has_video() && song.has_audio
+}
+
+test "names of results" {
+    assert default_output("a/talk.mp4") == "a/talk-snipsilence.mp4"
+    assert default_output("a.b/talk") == "a.b/talk-snipsilence"
+    assert default_output(".hidden") == ".hidden-snipsilence"
+}
+
+test "options" {
+    let s = parse_args(["--pause", "0.8", "--no-loudness", "x.wav", "-o", "y.wav"])?
+    assert s.pause == 0.8 && s.loudness.is_none() && s.output == "y.wav"
+    assert (try { parse_args(["--pause", "soon", "x.wav"])? }).is_err()
+    assert (try { parse_args(["--threshold", "nan", "x.wav"])? }).is_err()
+    assert (try { parse_args(["a.wav", "b.wav"])? }).is_err()
+    assert (try { parse_args(["--pause"])? }).is_err()
+    assert (try { parse_args([])? }).is_err()
+}
+
+test "times are shown as minutes and seconds" {
+    assert clock(83.46) == "1:23.5"
+    assert clock(5.0) == "0:05.0"
+}
