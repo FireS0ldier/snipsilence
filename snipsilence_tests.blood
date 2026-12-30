@@ -107,6 +107,13 @@ test "levels of silence, full scale, low and high sound" {
     assert wave(500.0, 8000).voice[50] > -4.0
 }
 
+test "windows stay on time at uneven sample rates" {
+    let m = Meter.new(22050)
+    let second: Vec<f32> = Vec.filled(22050 * 2, 0.0)
+    for _ in 0..20 { m.add(second) }
+    assert m.finish().all.len() == 2000
+}
+
 /// One second of a full-scale sine.
 priv fn sine(hz: f64, rate: u32) -> Vec<f32> {
     let out: Vec<f32> = []

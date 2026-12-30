@@ -31,8 +31,10 @@ pub struct Levels {
 /// Measures [[Levels]] of stereo sound that arrives piece by piece.
 pub struct Meter {
     priv filters: [Biquad; 10],
-    priv size: u64,
+    priv rate: u64,
     priv count: u64,
+    /// Frames until the window is full.
+    priv left: u64,
     priv sums: [f64; 3],
     priv powers: [Vec<f64>; 3],
 }
@@ -44,7 +46,7 @@ pub fn Meter.new(sample_rate: u32) -> Meter {
     let hiss = Biquad.high_pass(4000.0, r)
     Meter {
         filters: [cut, cut, top, hiss, hiss, cut, cut, top, hiss, hiss],
-        size: sample_rate.to_u64() / WINDOWS, count: 0, sums: [0.0, 0.0, 0.0], powers: [[], [], []],
+        rate: sample_rate.to_u64(), count: 0, left: sample_rate.to_u64() / WINDOWS, sums: [0.0, 0.0, 0.0], powers: [[], [], []],
     }
 }
 
@@ -53,6 +55,9 @@ priv fn Meter.close_window(mut m: Meter) {
     for b in 0..3 { m.powers[b].push(m.sums[b] / n) }
     m.sums = [0.0, 0.0, 0.0]
     m.count = 0
+    // Some rates don't divide evenly, so windows differ by a sample to stay on time.
+    let done = m.powers[0].len()
+    m.left = (done + 1) * m.rate / WINDOWS - done * m.rate / WINDOWS
 }
 
 pub fn Meter.add(mut m: Meter, samples: [f32]) {
@@ -70,7 +75,7 @@ pub fn Meter.add(mut m: Meter, samples: [f32]) {
             m.sums[2] += hiss * hiss
         }
         m.count += 1
-        if m.count == m.size { m.close_window() }
+        if m.count == m.left { m.close_window() }
     }
     m.filters = f
 }

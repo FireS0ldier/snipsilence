@@ -11,6 +11,7 @@
 - `--fast` uses the Mac's own video encoder.
 - Shows its progress in a terminal.
 - Reads more kinds of WAV files, and saves only the sound of a video if the result is a sound file.
+- Fixed: cuts drifted in WAV files with sample rates such as 22050 Hz.
 
 ## 0.1.0
 
