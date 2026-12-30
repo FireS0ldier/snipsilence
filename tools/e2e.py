@@ -166,7 +166,8 @@ if group == "files":
     tone("late.m4a", 12, ON)
     ff("-f", "lavfi", "-i", "color=black:s=320x240:r=30:d=12", "-itsoffset", "0.5", "-i", "late.m4a", "-c:a", "copy", "-pix_fmt", "yuv420p", "late.mp4")
     r = sh(BIN, "late.mp4", "--dry-run")
-    check("late sound keeps its offset", "cut 0:00.0 to 0:01.4" in r.stdout, r.stdout)
+    # Speech starts at 1.5 s, less the margin of 0.12 s. Without the offset it would be 0.9 s.
+    check("late sound keeps its offset", re.search(r"cut 0:00\.0 to 0:01\.[34]", r.stdout), r.stdout)
 
 if group == "errors":
     ff("-f", "lavfi", "-i", "color=black:s=64x64:d=1", "-pix_fmt", "yuv420p", "mute.mp4")
