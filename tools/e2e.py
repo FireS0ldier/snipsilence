@@ -128,6 +128,7 @@ if group == "lists":
     sh(BIN, "camera & 1.mp4", "-o", "camera.mp4")
     sh(BIN, "--export", "edl", "camera & 1.mp4")
     sh(BIN, "--export", "fcpxml", "camera & 1.mp4")
+    check("results can be read by others", all(os.stat(f).st_mode & 0o044 for f in ("camera.mp4", "camera & 1-snipsilence.edl")))
     n = frames("camera.mp4")
     root = ET.parse("camera & 1-snipsilence.fcpxml").getroot()
     t = lambda e, k: Fraction(e.get(k).rstrip("s"))

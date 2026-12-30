@@ -268,7 +268,10 @@ priv fn edit(
             width: media.width, height: media.height, sample_rate: rate,
         }
         let made = "$work/list"
-        std.sys.write_text(made, match kind { .Edl => edl(clip, kept), .Fcpxml => fcpxml(clip, kept) })?
+        // `write_text` would make a file that other users can't read.
+        let fd = std.sys.Fs.open(made, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, match kind { .Edl => edl(clip, kept), .Fcpxml => fcpxml(clip, kept) })?
         std.sys.Fs.rename(made, output)?
         std.sys.Stdio.write_out("wrote $output\n")?
         return
