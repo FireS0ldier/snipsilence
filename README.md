@@ -1,5 +1,7 @@
 # SnipSilence
 
+[![BloodPkg](https://bloodpkg.org/badge/fires0ldier/snipsilence.svg)](https://bloodpkg.org/pkg/fires0ldier/snipsilence/)
+
 Removes the pauses from speech recordings and sets their loudness, for videos and sound files.
 
 ```text
