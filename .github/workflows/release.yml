@@ -28,11 +28,19 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then brew install ffmpeg; else sudo apt-get update -q && sudo apt-get install -yq ffmpeg; fi
       - name: Build
         run: |
-          # Downloads should run on older processors too, not just on ones like the build machine's.
-          if [ "$RUNNER_OS" = Linux ]; then export BLOOD_CPU=generic; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            # Downloads should run on older processors too, not just on ones like the build machine's.
+            export BLOOD_CPU=generic
+            # Packed relocations need glibc 2.36, which Ubuntu 22.04 doesn't have.
+            printf '%s\n' '#!/bin/sh' 'for a; do case "$a" in -c|-S|-E|-fsyntax-only|--version|-v|-print*|-dump*) exec clang "$@" ;; esac; done' \
+              'exec clang "$@" -Wl,-z,nopack-relative-relocs' > "$RUNNER_TEMP/cc"
+            chmod +x "$RUNNER_TEMP/cc"
+            export BLOOD_CC="$RUNNER_TEMP/cc"
+          fi
           blood pkg fetch
           mkdir -p dist
           blood build snipsilence.main -o dist/snipsilence
+          if [ "$RUNNER_OS" = Linux ]; then objdump -p dist/snipsilence | sed -n '/Version References/,$p'; fi
       - name: Compare versions
         if: github.ref_type == 'tag'
         run: |
