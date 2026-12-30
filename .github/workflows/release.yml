@@ -1,0 +1,75 @@
+name: Release
+# A tag such as v0.2.0 builds the downloads and puts them into a draft release, which a person then
+# publishes. Pull requests that touch this file only try out the build.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-15, name: macos-arm64 }
+          - { os: ubuntu-24.04, name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, name: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood and FFmpeg
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.26
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          if [ "$RUNNER_OS" = macOS ]; then brew install ffmpeg; else sudo apt-get update -q && sudo apt-get install -yq ffmpeg; fi
+      - name: Build
+        run: |
+          # Downloads should run on older processors too, not just on ones like the build machine's.
+          if [ "$RUNNER_OS" = Linux ]; then export BLOOD_CPU=generic; fi
+          blood pkg fetch
+          mkdir -p dist
+          blood build snipsilence.main -o dist/snipsilence
+      - name: Compare versions
+        if: github.ref_type == 'tag'
+        run: |
+          test "$(dist/snipsilence --version)" = "snipsilence ${GITHUB_REF_NAME#v}"
+          grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+      - run: python3 tools/e2e.py dist/snipsilence
+      - name: Try it on an older Linux
+        if: runner.os == 'Linux'
+        run: |
+          ffmpeg -v error -f lavfi -i "aevalsrc='if(between(mod(t,3),1,2),0.2*sin(2000*t),0)':s=48000:d=9" dist/t.wav
+          docker run --rm -v "$PWD/dist:/d" ubuntu:22.04 /d/snipsilence /d/t.wav
+          sudo rm -f dist/t.wav dist/t-snipsilence.wav
+      - name: Pack
+        run: |
+          dir="snipsilence-${{ matrix.name }}"
+          mkdir "$dir"
+          cp dist/snipsilence README.md LICENSE "$dir/"
+          tar -czf "$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snipsilence-${{ matrix.name }}
+          path: snipsilence-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+  draft:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum snipsilence-*.tar.gz | tee SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "SnipSilence ${GITHUB_REF_NAME#v}" --generate-notes snipsilence-*.tar.gz SHA256SUMS.txt

@@ -1,39 +1,47 @@
 /// `snipsilence`: removes pauses from recordings and evens out their loudness.
 namespace snipsilence
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.2.0"
 
 const HELP: str = """
 snipsilence: removes pauses from speech recordings and sets their loudness
 
 Usage:
-  snipsilence [OPTIONS] INPUT
+  snipsilence [OPTIONS] INPUT...
 
-INPUT is a video or sound file. The result is INPUT-snipsilence with the same
-ending, next to the input. The input itself is never changed.
+Each INPUT is a video or sound file. The result is INPUT-snipsilence with the
+same ending, next to the input. The input itself is never changed.
 
 Options:
-  -o, --output FILE     name of the result
+  -o, --output PATH     name of the result, or an existing folder for results
   --pause SECONDS       shortest pause to remove (default 0.5)
   --keep SECONDS        quiet time left on each side of speech (default 0.12)
-  --threshold DB        level below which it is quiet, such as -40
-                        (default: measured from the recording)
+  --shorten SECONDS     shorten long pauses to this length instead
+  --threshold DB        treat everything below this level as quiet, such as -40
+                        (default: speech is found by itself)
   --loudness LUFS       target loudness (default -14)
   --no-loudness         leave the loudness alone
+  --fast                write videos faster: with the Mac's own encoder, or
+                        with a quicker setting elsewhere; files get larger
+  --export FORMAT       write a cut list for video editors instead of a new
+                        recording: edl or fcpxml
   --dry-run             only show what would be removed
-  --force               replace an existing result
+  --force               replace existing results
   --help, --version
 
-WAV files need no other program. Everything else needs FFmpeg 7 or newer.
+WAV files need no other program. Everything else needs FFmpeg.
 """
 
 pub struct Settings {
-    pub input: str,
+    pub inputs: Vec<str>,
+    /// Empty if the user gave none.
     pub output: str,
     pub pause: f64,
     pub keep: f64,
     pub threshold: Option<f64>,
     pub loudness: Option<f64>,
+    pub fast: bool,
+    pub list: Option<ListKind>,
     pub dry_run: bool,
     pub force: bool,
 }
@@ -44,59 +52,101 @@ priv fn number(option: str, text: str, low: f64, high: f64) -> f64 fails { Failu
     v
 }
 
-/// `talk.mp4` becomes `talk-snipsilence.mp4`.
-pub fn default_output(input: str) -> str {
-    let at = input.len()
-    let i = input.len()
+/// Where the ending of a file name begins, including its dot.
+priv fn ending_at(path: str) -> u64 {
+    let i = path.len()
     while i > 0 {
         i -= 1
-        if input.byte(i) == '/' { break }
-        if input.byte(i) == '.' && i > 0 && input.byte(i - 1) != '/' {
-            at = i
-            break
-        }
+        if path.byte(i) == '/' { break }
+        if path.byte(i) == '.' && i > 0 && path.byte(i - 1) != '/' { return i }
     }
-    "${input[0..at]}-snipsilence${input[at..input.len()]}"
+    path.len()
+}
+
+/// `talk.mp4` becomes `talk-snipsilence.mp4`, or `talk-snipsilence.edl` for a cut list.
+pub fn default_output(input: str, list: Option<ListKind>) -> str {
+    let at = ending_at(input)
+    let ending = match list {
+        .Some(.Edl) => ".edl",
+        .Some(.Fcpxml) => ".fcpxml",
+        .None => input[at..input.len()].clone(),
+    }
+    "${input[0..at]}-snipsilence$ending"
 }
 
 pub fn parse_args(args: Vec<str>) -> Settings fails { Failure } {
     let s = Settings {
-        input: "", output: "", pause: 0.5, keep: 0.12, threshold: .None,
-        loudness: .Some(-14.0), dry_run: false, force: false,
+        inputs: [], output: "", pause: 0.5, keep: 0.12, threshold: .None,
+        loudness: .Some(-14.0), fast: false, list: .None, dry_run: false, force: false,
     }
+    let shorten: Option<f64> = .None
+    let pause: Option<f64> = .None
+    let keep: Option<f64> = .None
+    let only_files = false
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
+        if only_files {
+            s.inputs.push(a.clone())
+            i += 1
+            continue
+        }
         match a {
+            "--" => only_files = true,
             "--dry-run" => s.dry_run = true,
             "--force" => s.force = true,
+            "--fast" => s.fast = true,
             "--no-loudness" => s.loudness = .None,
-            "-o" | "--output" | "--pause" | "--keep" | "--threshold" | "--loudness" => {
+            "-o" | "--output" | "--pause" | "--keep" | "--shorten" | "--threshold" | "--loudness" | "--export" => {
                 i += 1
                 if i >= args.len() { fail Failure { message: "$a needs a value" } }
                 let v = args[i].clone()
                 match a {
-                    "--pause" => s.pause = number(a, v, 0.1, 60.0)?,
-                    "--keep" => s.keep = number(a, v, 0.0, 5.0)?,
+                    "--pause" => pause = .Some(number(a, v, 0.1, 60.0)?),
+                    "--keep" => keep = .Some(number(a, v, 0.0, 5.0)?),
+                    "--shorten" => shorten = .Some(number(a, v, 0.05, 10.0)?),
                     "--threshold" => s.threshold = .Some(number(a, v, -80.0, -5.0)?),
                     "--loudness" => s.loudness = .Some(number(a, v, -40.0, -8.0)?),
+                    "--export" => s.list = match v {
+                        "edl" => .Some(.Edl),
+                        "fcpxml" => .Some(.Fcpxml),
+                        _ => fail Failure { message: "--export needs edl or fcpxml" },
+                    },
                     _ => s.output = v.clone(),
                 }
             }
             _ => {
                 if a.starts_with("-") { fail Failure { message: "unknown option $a; see snipsilence --help" } }
-                if !s.input.is_empty() { fail Failure { message: "one input at a time, please" } }
-                s.input = a.clone()
+                s.inputs.push(a.clone())
             }
         }
         i += 1
     }
-    if s.input.is_empty() { fail Failure { message: "no input; see snipsilence --help" } }
-    if s.output.is_empty() { s.output = default_output(s.input) }
+    if s.inputs.is_empty() { fail Failure { message: "no input; see snipsilence --help" } }
+    if shorten is .Some(left) {
+        if keep.is_some() { fail Failure { message: "--shorten and --keep exclude each other" } }
+        s.keep = left / 2.0
+        // A pause that is barely longer isn't worth a cut.
+        s.pause = std.f64.max(0.5, left + 0.1)
+    }
+    if keep is .Some(v) { s.keep = v }
+    if pause is .Some(v) { s.pause = v }
     s
 }
 
 priv fn is_wav(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".wav") }
+
+/// Whether files with this ending hold sound only.
+priv fn is_sound(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    let endings: Vec<str> = [".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".aif", ".aiff"]
+    for e in endings {
+        if name.ends_with(e) { return true }
+    }
+    false
+}
+
+priv fn whole(x: f64) -> i64 { std.f64.round(x).to_i64() }
 
 /// `83.46` seconds as `1:23.5`.
 pub fn clock(seconds: f64) -> str {
@@ -109,99 +159,146 @@ pub fn clock(seconds: f64) -> str {
 
 priv fn io_message(e: std.sys.IoError) -> str { "${e.path}: ${e.kind.message()}" }
 
-/// Edits the recording; `work` is an empty folder for temporary files.
-priv fn edit(s: Settings, work: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
-    let media = Media { num: 0, den: 1, video_seconds: 0.0, hdr: false, has_audio: true }
-    let wav = s.input.clone()
-    let plain = is_wav(s.input)
-    if !plain {
-        media = probe(s.input)?
-        if !media.has_audio { fail Failure { message: "${s.input} has no sound" } }
-        wav = "$work/in.wav"
-        extract_audio(s.input, wav)?
+/// Opens the sound of `input`, which FFmpeg decodes first if needed.
+priv fn open_sound(
+    input: str, work: str, mut media: Media, mut p: Progress,
+) -> Source needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    if is_wav(input) {
+        if wav_layout(input)? is .Some(l) { return Source.open(input, l)? }
     }
-    let sound = {
-        let bytes = std.sys.Fs.read(wav)?
-        try { audio.decode_wav(bytes)? } catch {
-            _ => fail Failure { message: "${s.input}: not a mono or stereo WAV file that can be read" },
-        }
-    }
-    let rate = sound.sample_rate
-    let frames = sound.frames()
-    if frames == 0 || rate < 8000 { fail Failure { message: "${s.input} has no usable sound" } }
+    media = probe(input)?
+    if !media.has_audio { fail Failure { message: "$input has no sound" } }
+    let pcm = "$work/in.pcm"
+    extract_audio(input, pcm, media.seconds, mut p)?
+    let size = std.sys.Fs.stat(pcm)?.len
+    Source.open(pcm, Layout { format: .F32, channels: 2, sample_rate: DECODED_RATE, offset: 0, frames: size / 8 })?
+}
 
-    let measured = levels(sound.samples, rate)
-    let threshold = 0.0
-    if s.threshold is .Some(t) { threshold = t } else {
-        let .Some(t) = auto_threshold(measured) else {
+priv fn measure(mut s: Source, mut p: Progress) -> Levels needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let meter = Meter.new(s.layout.sample_rate)
+    let block: Vec<f32> = []
+    let at: u64 = 0
+    let total = s.layout.frames
+    while at < total {
+        let end = std.num.min(at + BLOCK, total)
+        block.clear()
+        s.read(at, end, mut block)?
+        meter.add(block)
+        at = end
+        p.show("finding speech", at.to_f64() / total.to_f64())
+    }
+    meter.finish()
+}
+
+/// Edits `input` into `output`; `work` is an empty folder for temporary files.
+priv fn edit(
+    s: Settings, input: str, output: str, work: str, mut p: Progress,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let media = Media.sound_only()
+    let source = open_sound(input, work, mut media, mut p)?
+    defer source.close()
+    let rate = source.layout.sample_rate
+    let frames = source.layout.frames
+    if frames == 0 { fail Failure { message: "$input has no usable sound" } }
+
+    let levels = measure(mut source, mut p)?
+    let speech: Vec<Span> = []
+    let found = ""
+    if s.threshold is .Some(t) {
+        speech = find_louder(levels, t)
+        found = "quiet below ${whole(t)} dB"
+    } else {
+        let .Some(b) = balance(levels) else {
             fail Failure { message: "speech and background are too close to tell apart; set --threshold yourself" }
         }
-        threshold = t
+        speech = find_speech(levels, b)
+        found = "voice ${whole(b.voice)} dB, background ${whole(b.background)} dB"
     }
     let windows = WINDOWS.to_f64()
-    let kept = keep_spans(measured, threshold, std.f64.round(s.pause * windows).to_u64(), std.f64.round(s.keep * windows).to_u64())
-    if kept.len() == 0 { fail Failure { message: "everything is quieter than ${std.f64.round(threshold)} dB; set a lower --threshold" } }
+    let kept = keep_spans(
+        speech, levels.all.len(),
+        std.f64.round(s.pause * windows).to_u64(), std.f64.round(s.keep * windows).to_u64(),
+    )
+    if kept.len() == 0 { fail Failure { message: "found no speech; set a lower --threshold" } }
 
     // Cut on whole video frames, so sound and picture can't drift apart.
     let num = WINDOWS
     let den: u64 = 1
-    if media.has_video() {
-        num = media.num
+    let total = levels.all.len()
+    if media.has_video() || s.list.is_some() {
+        num = if media.has_video() { media.num } else { 30 }
         den = media.den
-        let seconds = std.f64.min(media.video_seconds, frames.to_f64() / rate.to_f64())
-        let total = std.f64.floor(seconds * num.to_f64() / den.to_f64()).to_u64()
+        if s.list.is_some() {
+            let r = editor_rate(num, den)
+            num = r.0
+            den = r.1
+        }
+        let seconds = source.layout.seconds()
+        if media.has_video() { seconds = std.f64.min(media.video_seconds, seconds) }
+        // The small extra keeps a rounded length from losing its last frame.
+        total = std.f64.floor(seconds * num.to_f64() / den.to_f64() + 0.01).to_u64()
         kept = to_frames(kept, num, den, total)
         if kept.len() == 0 { fail Failure { message: "nothing would be left of the video" } }
     }
     let parts: Vec<Span> = []
-    let after: u64 = 0
     for k in kept {
         let start = sample_at(k.start, num, den, rate)
         let end = sample_at(k.end, num, den, rate)
         if !media.has_video() { end = std.num.min(end, frames) }
-        if end > start {
-            parts.push(Span { start, end })
-            after += end - start
-        }
+        if end > start { parts.push(Span { start, end }) }
     }
+    let cut = Cut.new(move parts)
+    let after = cut.frames.to_f64() / rate.to_f64()
 
-    let before_s = frames.to_f64() / rate.to_f64()
-    let after_s = after.to_f64() / rate.to_f64()
+    p.clear()
     if s.dry_run {
         let last: u64 = 0
-        for p in parts {
-            if p.start > last { show_cut(last, p.start, rate)? }
-            last = p.end
+        for part in cut.parts {
+            if part.start > last { show_cut(last, part.start, rate)? }
+            last = part.end
         }
         if frames > last + rate.to_u64() / 20 { show_cut(last, frames, rate)? }
     }
-    std.sys.Stdio.write_out("quiet below ${std.f64.round(threshold)} dB, ${parts.len()} parts kept, ${clock(before_s)} -> ${clock(after_s)}\n")?
+    std.sys.Stdio.write_out("$found, ${cut.parts.len()} parts kept, ${clock(source.layout.seconds())} -> ${clock(after)}\n")?
     if s.dry_run { return }
 
-    let done = audio.Buffer { sample_rate: rate, samples: cut(sound.samples, parts, rate) }
-    if s.loudness is .Some(target) { done = audio.master_buffer_lufs(done, target.to_f32(), -1.0) }
-    let result_wav = "$work/out.wav"
-    let encoded = try { audio.encode_wav_i24(done)? } catch {
-        _ => fail Failure { message: "the result is too long for a WAV file" },
+    if s.list is .Some(kind) {
+        let clip = Clip {
+            path: std.sys.Fs.resolve(input)?, num, den, total, first: media.first, drop: media.drop,
+            width: media.width, height: media.height, sample_rate: rate,
+        }
+        let made = "$work/list"
+        std.sys.write_text(made, match kind { .Edl => edl(clip, kept), .Fcpxml => fcpxml(clip, kept) })?
+        std.sys.Fs.rename(made, output)?
+        std.sys.Stdio.write_out("wrote $output\n")?
+        return
     }
-    std.sys.Fs.write(result_wav, encoded)?
 
-    if is_wav(s.output) {
-        std.sys.Fs.rename(result_wav, s.output)?
-    } else {
-        let base = std.path.file_name(s.output) ?? "result"
+    let wav = is_wav(output)
+    if wav && cut.frames > WAV_LIMIT {
+        fail Failure { message: "the result is too long for a WAV file; choose another ending with -o, such as .flac" }
+    }
+    let sound = "$work/sound"
+    if s.loudness is .Some(target) { master(cut, mut source, target, sound, wav, mut p)? } else {
+        let _ = render(cut, mut source, Master { gain: 0.0, limit: false, ceiling: 0.0 }, sound, wav, mut p, "cutting")?
+    }
+    if wav { std.sys.Fs.rename(sound, output)? } else {
         // The ending chooses the format; the fixed start keeps it apart from our own files.
-        let made = "$work/result-$base"
-        if media.has_video() {
+        let made = "$work/result-${std.path.file_name(output) ?? "result"}"
+        if media.has_video() && !is_sound(output) {
             let script = "$work/filter.txt"
             std.sys.write_text(script, video_filter(kept, num, den))?
-            write_video(Job { input: s.input.clone(), wav: result_wav.clone(), script: script.clone(), out: made.clone() }, media)?
+            write_video(Job {
+                input: input.clone(), sound: sound.clone(), sample_rate: rate, script: script.clone(),
+                out: made.clone(), seconds: after, fast: s.fast,
+            }, media, mut p)?
         } else {
-            write_audio(result_wav, made)?
+            write_audio(sound, rate, made, after, mut p)?
         }
-        std.sys.Fs.rename(made, s.output)?
+        std.sys.Fs.rename(made, output)?
     }
-    std.sys.Stdio.write_out("wrote ${s.output}\n")?
+    p.clear()
+    std.sys.Stdio.write_out("wrote $output\n")?
 }
 
 priv fn show_cut(from: u64, to: u64, rate: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -219,22 +316,64 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
         return
     }
     let s = parse_args(args)?
-    if !std.sys.Fs.exists(s.input)? { fail Failure { message: "${s.input}: not found" } }
-    if std.sys.Fs.exists(s.output)? {
-        let same = std.path.resolve(s.input)? == std.path.resolve(s.output)?
-        if same { fail Failure { message: "input and result are the same file" } }
-        if !s.force && !s.dry_run { fail Failure { message: "${s.output} already exists; use --force to replace it" } }
+    let folder = is_folder(s.output)?
+    if s.inputs.len() > 1 && !s.output.is_empty() && !folder {
+        fail Failure { message: "with several inputs, -o must be an existing folder" }
     }
-    let work = "${s.output}.tmp"
+    if s.inputs.len() == 1 {
+        one(s, s.inputs[0], folder)?
+        return
+    }
+    let failed: u64 = 0
+    for input in s.inputs {
+        std.sys.Stdio.write_out("$input: ")?
+        // One bad file shouldn't stop the others.
+        let problem = try {
+            one(s, input, folder)?
+            ""
+        } catch {
+            Failure { message } => message,
+            std.sys.IoError { kind, path } => io_message(std.sys.IoError { kind, path }),
+        }
+        if !problem.is_empty() {
+            std.sys.Stdio.write_out("failed\n")?
+            std.sys.Stdio.eprintln("snipsilence: $problem")
+            failed += 1
+        }
+    }
+    if failed > 0 { fail Failure { message: "$failed of ${s.inputs.len()} files failed" } }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || !std.sys.Fs.exists(path)? { return false }
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == .Dir
+}
+
+/// Handles one input, with its checks and its temporary folder.
+priv fn one(
+    s: Settings, input: str, folder: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let output = if folder {
+        std.path.join(s.output, default_output(std.path.file_name(input) ?? "recording", s.list))
+    } else if s.output.is_empty() { default_output(input, s.list) } else { s.output.clone() }
+    if !std.sys.Fs.exists(input)? { fail Failure { message: "$input: not found" } }
+    if std.sys.Fs.exists(output)? {
+        let same = std.sys.Fs.resolve(input)? == std.sys.Fs.resolve(output)?
+        if same { fail Failure { message: "input and result are the same file" } }
+        if !s.force && !s.dry_run { fail Failure { message: "$output already exists; use --force to replace it" } }
+    }
+    let work = "$output.tmp"
     if std.sys.Fs.exists(work)? { fail Failure { message: "$work is in the way; delete it if no other run is using it" } }
     std.sys.Fs.make_dir_all(work)?
+    let p = Progress.new()
     let result = try {
-        edit(s, work)?
+        edit(s, input, output, work, mut p)?
         ""
     } catch {
         Failure { message } => message,
         std.sys.IoError { kind, path } => io_message(std.sys.IoError { kind, path }),
     }
+    p.clear()
     std.sys.Fs.remove_tree(work)?
     if !result.is_empty() { fail Failure { message: result.clone() } }
 }

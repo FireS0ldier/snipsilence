@@ -13,6 +13,20 @@ pub struct Media {
     pub video_seconds: f64,
     pub hdr: bool,
     pub has_audio: bool,
+    pub seconds: f64,
+    pub width: u64,
+    pub height: u64,
+    /// The camera's number for the first frame, and whether it counts in drop-frame timecode.
+    pub first: u64,
+    pub drop: bool,
+}
+
+/// A file with nothing but sound.
+pub fn Media.sound_only() -> Media {
+    Media {
+        num: 0, den: 1, video_seconds: 0.0, hdr: false, has_audio: true,
+        seconds: 0.0, width: 0, height: 0, first: 0, drop: false,
+    }
 }
 
 pub fn Media.has_video(m: Media) -> bool { m.num > 0 }
@@ -34,16 +48,22 @@ pub fn parse_rate(text: str) -> Option<(u64, u64)> {
 
 /// Reads the output of `ffprobe -of json`.
 pub fn parse_probe(text: str) -> Media fails { Failure } {
-    let m = Media { num: 0, den: 1, video_seconds: 0.0, hdr: false, has_audio: false }
+    let m = Media { has_audio: false, ..Media.sound_only() }
     let root = try { std.json.Value.parse(text)? } catch {
         _ => fail Failure { message: "ffprobe gave an unexpected answer" },
     }
-    let total = 0.0
-    if root.get_view("format") is .Some(f) { total = std.num.parse_f64(field(f, "duration")) ?? 0.0 }
+    let code = ""
+    if root.get_view("format") is .Some(f) {
+        m.seconds = std.num.parse_f64(field(f, "duration")) ?? 0.0
+        if f.get_view("tags") is .Some(t) { code = field(t, "timecode") }
+    }
     let .Some(streams) = root.get_view("streams") else { return m }
     for i in 0..streams.len() {
         let .Some(s) = streams.at_view(i) else { continue }
         let kind = field(s, "codec_type")
+        if code.is_empty() {
+            if s.get_view("tags") is .Some(t) { code = field(t, "timecode") }
+        }
         if kind == "audio" { m.has_audio = true }
         if kind == "video" && !m.has_video() {
             // Cover art of music files is a one-picture "video".
@@ -55,9 +75,17 @@ pub fn parse_probe(text: str) -> Media fails { Failure } {
             let rate = parse_rate(field(s, "avg_frame_rate")) ?? (parse_rate(field(s, "r_frame_rate")) ?? (30, 1))
             m.num = rate.0
             m.den = rate.1
-            m.video_seconds = std.num.parse_f64(field(s, "duration")) ?? total
+            m.video_seconds = std.num.parse_f64(field(s, "duration")) ?? m.seconds
+            if s.get_view("width") is .Some(w) { m.width = w.as_u64() ?? 0 }
+            if s.get_view("height") is .Some(h) { m.height = h.as_u64() ?? 0 }
             let transfer = field(s, "color_transfer")
             m.hdr = transfer == "smpte2084" || transfer == "arib-std-b67"
+        }
+    }
+    if m.has_video() {
+        if parse_timecode(code, m.num, m.den) is .Some(t) {
+            m.first = t.0
+            m.drop = t.1
         }
     }
     m
@@ -81,18 +109,75 @@ pub fn run_tool(program: str, args: Vec<str>) -> str needs { std.sys.Process } f
 pub fn probe(path: str) -> Media needs { std.sys.Process } fails { Failure } {
     let text = run_tool("ffprobe", [
         "-v", "error", "-show_entries",
-        "format=duration:stream=codec_type,avg_frame_rate,r_frame_rate,duration,color_transfer:stream_disposition=attached_pic",
+        "format=duration:stream=codec_type,avg_frame_rate,r_frame_rate,duration,color_transfer,width,height:stream_disposition=attached_pic:stream_tags=timecode:format_tags=timecode",
         "-of", "json", "file:$path",
     ])?
     parse_probe(text)?
 }
 
-/// Decodes the first sound track to a 48 kHz stereo WAV that starts at time zero.
-pub fn extract_audio(path: str, wav: str) needs { std.sys.Process } fails { Failure } {
-    let _ = run_tool("ffmpeg", [
-        "-nostdin", "-v", "error", "-y", "-i", "file:$path", "-map", "0:a:0", "-vn",
-        "-af", "aresample=48000:async=1:first_pts=0", "-ac", "2", "-c:a", "pcm_f32le", "file:$wav",
-    ])?
+/// Finds the time in what `ffmpeg -progress` wrote, in seconds.
+pub fn progress_seconds(text: str) -> Option<f64> {
+    let at: Option<f64> = .None
+    for line in text.lines() {
+        if line.starts_with("out_time_us=") {
+            let us = std.num.parse_f64(line[12..line.len()]) ?? -1.0
+            if us >= 0.0 { at = .Some(us / 1000000.0) }
+        }
+    }
+    at
+}
+
+/// Runs `ffmpeg` and shows how much of `seconds` it has written.
+priv fn run_ffmpeg(
+    args: Vec<str>, seconds: f64, mut p: Progress, step: str,
+) needs { std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let cmd = std.sys.command("ffmpeg")
+    for a in ["-nostdin", "-v", "error", "-y", "-progress", "pipe:1"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: false, detached: false,
+        })?
+        let text = std.bytes.Bytes.new()
+        while true {
+            text.clear()
+            // If its answers can't be read, `close` below still waits for it and says how it went.
+            if (child.read_stdout_some(mut text) ?? 0) == 0 { break }
+            if progress_seconds(std.text.from_utf8_lossy(text)) is .Some(at) {
+                p.show(step, at / std.f64.max(seconds, 0.001))
+            }
+        }
+        std.sys.IoChild.close(move child)?
+    } catch {
+        std.sys.IoError { .. } => fail Failure { message: "could not run ffmpeg; is FFmpeg installed?" },
+    }
+    if out.status is .Code(0) { return }
+    let lines = out.stderr.trim().lines()
+    let why = if lines.len() > 0 { lines[lines.len() - 1].clone() } else { "no reason given" }
+    fail Failure { message: "ffmpeg failed: $why" }
+}
+
+/// The rate at which [[extract_audio]] writes.
+pub const DECODED_RATE: u32 = 48000
+
+/// Decodes the first sound track to plain 32-bit stereo samples that start at time zero.
+pub fn extract_audio(
+    path: str, out: str, seconds: f64, mut p: Progress,
+) needs { std.sys.Process, std.sys.Stdio } fails { Failure } {
+    run_ffmpeg([
+        "-i", "file:$path", "-map", "0:a:0", "-vn", "-af", "aresample=48000:async=1:first_pts=0",
+        "-ac", "2", "-c:a", "pcm_f32le", "-f", "f32le", "file:$out",
+    ], seconds, mut p, "reading sound")?
+}
+
+/// The major version in the output of `ffmpeg -version`; `.None` for development builds.
+pub fn major_version(text: str) -> Option<u64> {
+    let words = text.split(" ")
+    if words.len() < 3 { return .None }
+    let v = words[2].clone()
+    if v.starts_with("n") { v = v[1..v.len()].clone() }
+    let n = std.num.parse_u64(v.split(".")[0]) ?? 0
+    if n == 0 { .None } else { .Some(n) }
 }
 
 /// A binary search over `spans[from..to]`. FFmpeg refuses long flat sums, and this is also faster.
@@ -110,28 +195,67 @@ pub fn video_filter(spans: Vec<Span>, num: u64, den: u64) -> str {
 /// The files that take part in writing a video.
 pub struct Job {
     pub input: str,
-    pub wav: str,
+    /// 24-bit stereo samples without a header, `sample_rate` per second.
+    pub sound: str,
+    pub sample_rate: u32,
     pub script: str,
     pub out: str,
+    /// Length of the result.
+    pub seconds: f64,
+    pub fast: bool,
 }
 
-/// Joins the kept pictures of `j.input` with the finished sound in `j.wav`.
-pub fn write_video(j: Job, m: Media) needs { std.sys.Process } fails { Failure } {
-    let args: Vec<str> = [
-        "-nostdin", "-v", "error", "-y", "-i", "file:${j.input}", "-i", "file:${j.wav}",
-        "-map", "0:v:0", "-map", "1:a:0", "-/filter:v", j.script.clone(), "-r", "${m.num}/${m.den}",
-    ]
-    let codec: Vec<str> = if m.hdr {
-        ["-c:v", "libx265", "-crf", "20", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-x265-params", "log-level=error"]
+priv fn software_codec(hdr: bool, fast: bool) -> Vec<str> {
+    let preset = if fast { "veryfast" } else { "medium" }
+    if hdr {
+        ["-c:v", "libx265", "-crf", "20", "-preset", preset, "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-x265-params", "log-level=error"]
     } else {
-        ["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-pix_fmt", "yuv420p"]
+        ["-c:v", "libx264", "-crf", "18", "-preset", preset, "-pix_fmt", "yuv420p"]
     }
-    for a in codec { args.push(a.clone()) }
-    for a in ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "file:${j.out}"] { args.push(a.clone()) }
-    let _ = run_tool("ffmpeg", args)?
 }
 
-/// Encodes `wav` in the format that fits the name of `out`.
-pub fn write_audio(wav: str, out: str) needs { std.sys.Process } fails { Failure } {
-    let _ = run_tool("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", "file:$wav", "-b:a", "192k", "file:$out"])?
+/// The video encoder built into Macs.
+priv fn mac_codec(hdr: bool) -> Vec<str> {
+    if hdr {
+        ["-c:v", "hevc_videotoolbox", "-q:v", "65", "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1"]
+    } else {
+        ["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p"]
+    }
+}
+
+priv fn join_args(start: Vec<str>, codec: Vec<str>, end: Vec<str>) -> Vec<str> {
+    let all = start.clone()
+    all.append_cloned(codec)
+    all.append_cloned(end)
+    all
+}
+
+/// Joins the kept pictures of `j.input` with the finished sound in `j.sound`.
+pub fn write_video(j: Job, m: Media, mut p: Progress) needs { std.sys.Process, std.sys.Stdio } fails { Failure } {
+    // FFmpeg 7 brought a new option for filters in files, and later versions drop the old one.
+    let old = (major_version(run_tool("ffmpeg", ["-version"])?) ?? 7) < 7
+    let start: Vec<str> = [
+        "-i", "file:${j.input}", "-f", "s24le", "-ar", "${j.sample_rate}", "-ac", "2", "-i", "file:${j.sound}",
+        "-map", "0:v:0", "-map", "1:a:0", if old { "-filter_script:v" } else { "-/filter:v" }, j.script.clone(),
+        "-r", "${m.num}/${m.den}",
+    ]
+    let end: Vec<str> = ["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "file:${j.out}"]
+    if j.fast && run_tool("ffmpeg", ["-hide_banner", "-encoders"])?.contains(" h264_videotoolbox ") {
+        // It is missing in virtual machines and refuses some sizes; then the processor does the work.
+        let done = try {
+            run_ffmpeg(join_args(start, mac_codec(m.hdr), end), j.seconds, mut p, "writing video")?
+            true
+        } catch { Failure { .. } => false }
+        if done { return }
+    }
+    run_ffmpeg(join_args(start, software_codec(m.hdr, j.fast), end), j.seconds, mut p, "writing video")?
+}
+
+/// Encodes 24-bit stereo samples in the format that fits the name of `out`.
+pub fn write_audio(
+    sound: str, sample_rate: u32, out: str, seconds: f64, mut p: Progress,
+) needs { std.sys.Process, std.sys.Stdio } fails { Failure } {
+    run_ffmpeg([
+        "-f", "s24le", "-ar", "$sample_rate", "-ac", "2", "-i", "file:$sound", "-b:a", "192k", "file:$out",
+    ], seconds, mut p, "writing sound")?
 }

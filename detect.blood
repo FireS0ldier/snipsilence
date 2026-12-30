@@ -18,24 +18,81 @@ priv fn to_db(power: f64) -> f64 {
     10.0 * std.f64.log10(power)
 }
 
-/// Level of each 10 ms window of interleaved stereo `samples`, in dBFS (at least -90).
-pub fn levels(samples: [f32], sample_rate: u32) -> Vec<f64> {
-    let size = sample_rate.to_u64() / WINDOWS
-    let out: Vec<f64> = []
-    if size == 0 { return out }
-    let frames = samples.len() / 2
-    let at: u64 = 0
-    while at < frames {
-        let end = std.num.min(at + size, frames)
-        let sum = 0.0
-        for i in (at * 2)..(end * 2) {
-            let v = samples[i].to_f64()
-            sum += v * v
+/// The level of each 10 ms window in dBFS (at least -90).
+pub struct Levels {
+    /// Everything.
+    pub all: Vec<f64>,
+    /// 150 to 3500 Hz, where vowels are. Hum and rumble lie below.
+    pub voice: Vec<f64>,
+    /// Above 4 kHz, where "s", "f" and "t" are.
+    pub hiss: Vec<f64>,
+}
+
+/// Measures [[Levels]] of stereo sound that arrives piece by piece.
+pub struct Meter {
+    priv filters: [Biquad; 10],
+    priv size: u64,
+    priv count: u64,
+    priv sums: [f64; 3],
+    priv powers: [Vec<f64>; 3],
+}
+
+pub fn Meter.new(sample_rate: u32) -> Meter {
+    let r = sample_rate.to_f64()
+    let cut = Biquad.high_pass(150.0, r)
+    let top = Biquad.low_pass(3500.0, r)
+    let hiss = Biquad.high_pass(4000.0, r)
+    Meter {
+        filters: [cut, cut, top, hiss, hiss, cut, cut, top, hiss, hiss],
+        size: sample_rate.to_u64() / WINDOWS, count: 0, sums: [0.0, 0.0, 0.0], powers: [[], [], []],
+    }
+}
+
+priv fn Meter.close_window(mut m: Meter) {
+    let n = (m.count * 2).to_f64()
+    for b in 0..3 { m.powers[b].push(m.sums[b] / n) }
+    m.sums = [0.0, 0.0, 0.0]
+    m.count = 0
+}
+
+pub fn Meter.add(mut m: Meter, samples: [f32]) {
+    let f = m.filters
+    for i in 0..(samples.len() / 2) {
+        for c in 0..2 {
+            let x = samples[i * 2 + c].to_f64()
+            let at = c * 5
+            let voice = x
+            for k in at..(at + 3) { voice = f[k].step(voice) }
+            let hiss = x
+            for k in (at + 3)..(at + 5) { hiss = f[k].step(hiss) }
+            m.sums[0] += x * x
+            m.sums[1] += voice * voice
+            m.sums[2] += hiss * hiss
         }
-        out.push(to_db(sum / ((end - at) * 2).to_f64()))
-        at = end
+        m.count += 1
+        if m.count == m.size { m.close_window() }
+    }
+    m.filters = f
+}
+
+/// Averages each window with its neighbours, so that noise doesn't flicker around a threshold.
+priv fn smooth_db(powers: Vec<f64>) -> Vec<f64> {
+    let n = powers.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let from = if i > 0 { i - 1 } else { 0 }
+        let to = std.num.min(i + 2, n)
+        let sum = 0.0
+        for k in from..to { sum += powers[k] }
+        out.push(to_db(sum / (to - from).to_f64()))
     }
     out
+}
+
+pub fn Meter.finish(mut m: Meter) -> Levels {
+    if m.count > 0 { m.close_window() }
+    let all: Vec<f64> = [to_db(p) for p in m.powers[0]]
+    Levels { all, voice: smooth_db(m.powers[1]), hiss: smooth_db(m.powers[2]) }
 }
 
 priv fn compare(a: f64, b: f64) -> Ordering {
@@ -44,56 +101,149 @@ priv fn compare(a: f64, b: f64) -> Ordering {
     .Equal
 }
 
-/// A level between the background noise and the voice, or `.None` when the two are too close.
-pub fn auto_threshold(all: Vec<f64>) -> Option<f64> {
-    if all.len() < 10 { return .None }
-    let sorted = all.clone()
+/// The value that `part` of `values` (not empty) lie below.
+priv fn percentile(values: Vec<f64>, part: f64) -> f64 {
+    let sorted = values.clone()
     sorted.sort_by { a, b => compare(a, b) }
-    let floor = sorted[sorted.len() / 20]
-    let voice = sorted[sorted.len() * 9 / 10]
-    if voice < -60.0 || voice - floor < 12.0 { return .None }
-    .Some(std.f64.min(std.f64.max(floor + 8.0, voice - 30.0), voice - 10.0))
+    let n = sorted.len()
+    sorted[std.num.min((n.to_f64() * part).to_u64(), n - 1)]
 }
 
-/// The windows to keep: everything louder than `threshold`, widened by `pad` windows on both
-/// sides. Gaps shorter than `min_pause` windows stay, and sounds shorter than 3 windows (clicks)
-/// don't count as speech.
-pub fn keep_spans(all: Vec<f64>, threshold: f64, min_pause: u64, pad: u64) -> Vec<Span> {
-    let loud: Vec<Span> = []
+/// How loud the voice and the background are, in dB.
+@derive(Copy, Show)
+pub struct Balance {
+    pub voice: f64,
+    pub background: f64,
+}
+
+/// `.None` if nothing stands out from the background.
+pub fn balance(l: Levels) -> Option<Balance> {
+    if l.voice.len() < 10 { return .None }
+    let background = percentile(l.voice, 0.05)
+    // Only what stands out counts, so that long silences don't pull the voice down.
+    let loud: Vec<f64> = [v for v in l.voice if v > background + 10.0]
+    if loud.len() < 10 { return .None }
+    let voice = percentile(loud, 0.85)
+    if voice < -60.0 || voice - background < 12.0 { return .None }
+    .Some(Balance { voice, background })
+}
+
+/// The background around each window: the level that a tenth of the 20 s around it lies below. It
+/// follows changing noise and music.
+priv fn floors(levels: Vec<f64>) -> Vec<f64> {
+    let n = levels.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let near: Vec<f64> = []
+    let at: u64 = 0
+    while at < n {
+        near.clear()
+        let i = if at > 1000 { at - 1000 } else { 0 }
+        while i < std.num.min(at + 1000, n) {
+            near.push(levels[i])
+            i += 3
+        }
+        let floor = percentile(near, 0.1)
+        for _ in at..std.num.min(at + 50, n) { out.push(floor) }
+        at += 50
+    }
+    out
+}
+
+/// The stretches where `on` is true.
+priv fn runs(on: Vec<bool>) -> Vec<Span> {
+    let out: Vec<Span> = []
     let i: u64 = 0
-    let n = all.len()
+    let n = on.len()
     while i < n {
-        if all[i] <= threshold {
+        if !on[i] {
             i += 1
             continue
         }
         let start = i
-        while i < n && all[i] > threshold { i += 1 }
-        loud.push(Span { start, end: i })
+        while i < n && on[i] { i += 1 }
+        out.push(Span { start, end: i })
     }
-    // Join across short gaps first, so that a syllable next to speech is never lost as a click.
-    let joined: Vec<Span> = []
-    for s in loud {
-        let count = joined.len()
-        if count > 0 && s.start - joined[count - 1].end < min_pause {
-            joined[count - 1] = Span { start: joined[count - 1].start, end: s.end }
-        } else {
-            joined.push(s)
-        }
-    }
+    out
+}
+
+/// Joins spans less than `gap` apart.
+priv fn join(spans: Vec<Span>, gap: u64) -> Vec<Span> {
     let out: Vec<Span> = []
-    for s in joined {
-        if s.len() < 3 { continue }
-        let start = if s.start > pad { s.start - pad } else { 0 }
-        let end = std.num.min(s.end + pad, n)
+    for s in spans {
         let count = out.len()
-        if count > 0 && start <= out[count - 1].end {
-            out[count - 1] = Span { start: out[count - 1].start, end }
+        if count > 0 && s.start < out[count - 1].end + gap {
+            out[count - 1] = Span { start: out[count - 1].start, end: std.num.max(s.end, out[count - 1].end) }
         } else {
-            out.push(Span { start, end })
+            out.push(s)
         }
     }
     out
+}
+
+/// The longest gap inside a word, such as before the "t" in "act", in windows.
+priv const WORD_GAP: u64 = 8
+/// How far a word may reach beyond its loud part, in windows.
+priv const WORD_REACH: u64 = 60
+
+/// Where someone speaks. A word needs a clearly audible part. From there it grows over quieter
+/// sound on both sides, so that soft beginnings and endings stay.
+pub fn find_speech(l: Levels, b: Balance) -> Vec<Span> {
+    let voice_floor = floors(l.voice)
+    let hiss_floor = floors(l.hiss)
+    let v = b.voice
+    let strong: Vec<bool> = []
+    let weak: Vec<bool> = []
+    for i in 0..l.voice.len() {
+        // The limits below the voice matter in quiet rooms, those above the background in loud ones.
+        let vf = voice_floor[i]
+        let hf = hiss_floor[i]
+        strong.push(l.voice[i] > std.f64.max(v - 30.0, std.f64.min(vf + 8.0, v - 14.0))
+            || l.hiss[i] > std.f64.max(v - 30.0, hf + 12.0))
+        weak.push(l.voice[i] > std.f64.max(v - 36.0, std.f64.min(vf + 5.0, v - 17.0))
+            || l.hiss[i] > std.f64.max(v - 42.0, hf + 6.0))
+    }
+    let soft = [r for r in runs(weak) if r.len() >= 3]
+    let out: Vec<Span> = []
+    // Sounds shorter than 3 windows are clicks.
+    let words = [w for w in join(runs(strong), 3) if w.len() >= 3]
+    let next: u64 = 0
+    for w in words {
+        let start = w.start
+        let end = w.end
+        while next < soft.len() && soft[next].end <= w.start { next += 1 }
+        if next < soft.len() && soft[next].start < start { start = soft[next].start }
+        let k = next
+        while k > 0 && start < soft[k - 1].end + WORD_GAP && w.start < start + WORD_REACH {
+            k -= 1
+            start = soft[k].start
+        }
+        k = next
+        while k < soft.len() && soft[k].start < end + WORD_GAP && end < w.end + WORD_REACH {
+            end = std.num.max(end, soft[k].end)
+            k += 1
+        }
+        if w.start - start > WORD_REACH { start = w.start - WORD_REACH }
+        out.push(Span { start, end: std.num.min(end, w.end + WORD_REACH) })
+    }
+    join(out, 1)
+}
+
+/// Where the sound is louder than `threshold` dB.
+pub fn find_louder(l: Levels, threshold: f64) -> Vec<Span> {
+    let on: Vec<bool> = [v > threshold for v in l.all]
+    runs(on)
+}
+
+/// What to keep of `n` windows: `speech`, widened by `pad` windows on both sides. Gaps shorter than
+/// `min_pause` windows stay, and sounds shorter than 3 windows (clicks) don't count as speech.
+pub fn keep_spans(speech: Vec<Span>, n: u64, min_pause: u64, pad: u64) -> Vec<Span> {
+    // Join across short gaps first, so that a syllable next to speech is never lost as a click.
+    let wide: Vec<Span> = []
+    for s in join(speech, min_pause) {
+        if s.len() < 3 { continue }
+        wide.push(Span { start: if s.start > pad { s.start - pad } else { 0 }, end: std.num.min(s.end + pad, n) })
+    }
+    join(wide, 1)
 }
 
 /// Moves window spans onto video frames of `num/den` frames per second, never cutting into a
@@ -117,30 +267,4 @@ pub fn to_frames(spans: Vec<Span>, num: u64, den: u64, total: u64) -> Vec<Span> 
 /// The sample at which unit `at` begins, for `num/den` units per second.
 pub fn sample_at(at: u64, num: u64, den: u64, sample_rate: u32) -> u64 {
     (at * den * sample_rate.to_u64() + num / 2) / num
-}
-
-/// Copies the kept parts of interleaved stereo `samples`. Each cut fades over 5 ms on both sides
-/// to avoid clicks. Samples past the end are silent, which keeps sound and picture equally long.
-pub fn cut(samples: [f32], spans: Vec<Span>, sample_rate: u32) -> Vec<f32> {
-    let frames = samples.len() / 2
-    let fade = sample_rate.to_u64() / 200
-    let out: Vec<f32> = []
-    for s in spans {
-        let n = s.len()
-        let ramp = std.num.min(fade, n / 2)
-        for i in 0..n {
-            let gain = 1.0
-            if s.start > 0 && i < ramp { gain = (i.to_f64() + 0.5) / ramp.to_f64() }
-            if s.end < frames && n - i <= ramp { gain = ((n - i).to_f64() - 0.5) / ramp.to_f64() }
-            let at = s.start + i
-            if at < frames {
-                out.push((samples[at * 2].to_f64() * gain).to_f32())
-                out.push((samples[at * 2 + 1].to_f64() * gain).to_f32())
-            } else {
-                out.push(0.0)
-                out.push(0.0)
-            }
-        }
-    }
-    out
 }

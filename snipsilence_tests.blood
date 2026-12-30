@@ -1,51 +1,141 @@
 namespace snipsilence
 
-/// `loud` windows at -20 dB and `quiet` windows at -60 dB, alternating.
-priv fn pattern(parts: Vec<u64>) -> Vec<f64> {
-    let out: Vec<f64> = []
+/// Speech and pauses in windows, starting with a pause.
+priv fn speech(parts: Vec<u64>) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let at: u64 = 0
     let loud = false
     for p in parts {
-        for _ in 0..p { out.push(if loud { -20.0 } else { -60.0 }) }
+        if loud && p > 0 { out.push(Span { start: at, end: at + p }) }
+        at += p
         loud = !loud
     }
     out
 }
 
+/// Levels that change from one part to the next: (windows, voice, hiss).
+priv fn scene(parts: Vec<(u64, f64, f64)>) -> Levels {
+    let l = Levels { all: [], voice: [], hiss: [] }
+    for p in parts {
+        for _ in 0..p.0 {
+            l.all.push(std.f64.max(p.1, p.2))
+            l.voice.push(p.1)
+            l.hiss.push(p.2)
+        }
+    }
+    l
+}
+
+priv fn found(l: Levels) -> Vec<Span> {
+    let .Some(b) = balance(l) else { return [] }
+    find_speech(l, b)
+}
+
 test "pauses are removed and speech keeps its margin" {
-    let got = keep_spans(pattern([100, 200, 100, 200, 100]), -40.0, 50, 12)
+    let got = keep_spans(speech([100, 200, 100, 200, 100]), 700, 50, 12)
     assert got.len() == 2
     assert got[0] == Span { start: 88, end: 312 }
     assert got[1] == Span { start: 388, end: 612 }
 }
 
 test "short gaps stay" {
-    let got = keep_spans(pattern([0, 100, 49, 100]), -40.0, 50, 12)
+    let got = keep_spans(speech([0, 100, 49, 100]), 249, 50, 12)
     assert got.len() == 1 && got[0] == Span { start: 0, end: 249 }
 }
 
 test "margins that meet become one part" {
-    let got = keep_spans(pattern([0, 100, 60, 100]), -40.0, 50, 40)
+    let got = keep_spans(speech([0, 100, 60, 100]), 260, 50, 40)
     assert got.len() == 1
 }
 
 test "a click alone is not speech, a short word next to speech is" {
-    assert keep_spans(pattern([100, 2, 100]), -40.0, 50, 12).len() == 0
-    let got = keep_spans(pattern([100, 2, 10, 100]), -40.0, 50, 0)
+    assert keep_spans(speech([100, 2, 100]), 202, 50, 12).len() == 0
+    let got = keep_spans(speech([100, 2, 10, 100]), 212, 50, 0)
     assert got.len() == 1 && got[0].start == 100
 }
 
-test "threshold sits between noise and voice" {
-    let t = auto_threshold(pattern([300, 700]))
-    assert t is .Some(v) && v > -60.0 && v < -30.0
-    assert auto_threshold(pattern([1000])).is_none()
-    assert auto_threshold([]).is_none()
+test "voice and background are told apart" {
+    let b = balance(scene([(300, -60.0, -80.0), (700, -20.0, -50.0)]))
+    assert b is .Some(v) && v.voice == -20.0 && v.background == -60.0
+    // One sentence in a long silence.
+    assert balance(scene([(9000, -60.0, -80.0), (300, -20.0, -50.0)])) is .Some(v) && v.voice == -20.0
+    assert balance(scene([(1000, -20.0, -50.0)])).is_none()
+    assert balance(scene([(1000, -90.0, -90.0)])).is_none()
+    assert balance(scene([])).is_none()
 }
 
-test "levels of silence and full scale" {
+test "a soft ending stays, also after a short gap" {
+    let got = found(scene([(300, -60.0, -80.0), (100, -20.0, -50.0), (20, -52.0, -80.0), (300, -60.0, -80.0)]))
+    assert got.len() == 1 && got[0] == Span { start: 300, end: 420 }
+    // "act": the vowel, a closed mouth, then a "t" that has no low sound.
+    let t = found(scene([(300, -60.0, -80.0), (100, -20.0, -50.0), (6, -60.0, -80.0), (5, -60.0, -45.0), (300, -60.0, -80.0)]))
+    assert t.len() == 1 && t[0] == Span { start: 300, end: 411 }
+    let start = found(scene([(300, -60.0, -80.0), (5, -60.0, -45.0), (6, -60.0, -80.0), (100, -20.0, -50.0), (300, -60.0, -80.0)]))
+    assert start.len() == 1 && start[0] == Span { start: 300, end: 411 }
+}
+
+test "quiet sound far from speech is no speech" {
+    // A breath in the middle of a pause.
+    let got = found(scene([(300, -20.0, -50.0), (100, -70.0, -80.0), (40, -54.0, -64.0), (100, -70.0, -80.0), (300, -20.0, -50.0)]))
+    assert got.len() == 2 && got[0].end == 300 && got[1].start == 540
+}
+
+test "the background may change" {
+    // Music starts halfway, 18 dB below the voice. Its first seconds may stay, but once it has gone
+    // on for a while, the speech in it is found.
+    let got = found(scene([
+        (500, -70.0, -80.0), (500, -20.0, -50.0), (500, -70.0, -80.0),
+        (2500, -38.0, -60.0), (500, -20.0, -50.0), (2500, -38.0, -60.0),
+    ]))
+    let last = got[got.len() - 1]
+    assert last.start == 4000 && last.end == 4500
+}
+
+test "levels of silence, full scale, low and high sound" {
+    let m = Meter.new(48000)
     let quiet: Vec<f32> = Vec.filled(960, 0.0)
-    assert levels(quiet, 48000)[0] == -90.0
-    let full: Vec<f32> = Vec.filled(960, 1.0)
-    assert levels(full, 48000)[0] == 0.0
+    m.add(quiet)
+    let l = m.finish()
+    assert l.all.len() == 1 && l.all[0] == -90.0 && l.voice[0] == -90.0
+    let low = wave(50.0, 48000)
+    assert low.all[50] > -4.0 && low.voice[50] < -30.0 && low.hiss[50] < -60.0
+    let vowel = wave(500.0, 48000)
+    assert vowel.voice[50] > -4.0 && vowel.hiss[50] < -30.0
+    let hiss = wave(7000.0, 48000)
+    assert hiss.voice[50] < -12.0 && hiss.hiss[50] > -5.0
+    // Telephone sound has nothing up there, but must not break anything.
+    assert wave(500.0, 8000).voice[50] > -4.0
+}
+
+/// One second of a full-scale sine.
+priv fn sine(hz: f64, rate: u32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..rate.to_u64() {
+        let v = std.f64.sin(2.0 * std.f64.PI * hz * i.to_f64() / rate.to_f64()).to_f32()
+        out.push(v)
+        out.push(v)
+    }
+    out
+}
+
+priv fn wave(hz: f64, rate: u32) -> Levels {
+    let m = Meter.new(rate)
+    m.add(sine(hz, rate))
+    m.finish()
+}
+
+test "loudness agrees with the audio package" {
+    let rates: Vec<u32> = [48000, 44100, 16000]
+    for rate in rates {
+        let s = sine(997.0, rate)
+        let m = Loudness.new(rate)
+        // In uneven pieces, as files arrive.
+        m.add(s.view_of()[0..2002])
+        m.add(s.view_of()[2002..s.len()])
+        let want = audio.measure_lufs(s, rate).integrated_lufs.to_f64()
+        assert m.integrated() is .Some(got) && (got - want).abs() < 0.06
+    }
+    assert Loudness.new(48000).integrated().is_none()
 }
 
 test "frames always cover the speech" (seed: u64, mut random: std.Tape) {
@@ -66,33 +156,131 @@ test "parts of a cut add up to the frame count" {
     assert total == sample_at(1000, 30000, 1001, 48000)
 }
 
-test "cutting fades at the seams only" {
-    let sound: Vec<f32> = Vec.filled(2000 * 2, 1.0)
-    let got = cut(sound, [Span { start: 0, end: 500 }, Span { start: 1000, end: 2000 }], 8000)
-    assert got.len() == 1500 * 2
-    assert got[0] == 1.0
-    assert got[499 * 2] < 0.1 && got[500 * 2] < 0.1
-    assert got[250 * 2] == 1.0
-    assert got[1499 * 2] == 1.0
+/// A mono 16-bit WAV file of `frames` samples of value 16384, with a chunk to skip.
+priv fn small_wav(frames: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(0)
+    b.push_str("WAVELIST")
+    b.push_u32_le(3)
+    b.push_str("abc_fmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(8000)
+    b.push_u32_le(16000)
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    // As left by a recorder that lost power.
+    b.push_u32_le(4294967295)
+    for _ in 0..frames { b.push_u16_le(16384) }
+    b
 }
 
-test "sound shorter than the picture is filled with silence" {
-    let sound: Vec<f32> = Vec.filled(100 * 2, 1.0)
-    let got = cut(sound, [Span { start: 50, end: 150 }], 8000)
-    assert got.len() == 100 * 2 && got[199] == 0.0
+test "a WAV file is read and cut piece by piece" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("a.wav", small_wav(2000).into_vec())?
+        let l = wav_layout("a.wav")? ?? Layout { format: .F32, channels: 0, sample_rate: 0, offset: 0, frames: 0 }
+        assert l.frames == 2000 && l.channels == 1 && l.sample_rate == 8000 && l.format == .I16
+        let s = Source.open("a.wav", l)?
+        defer s.close()
+        let c = Cut.new([Span { start: 0, end: 500 }, Span { start: 1000, end: 2000 }])
+        assert c.frames == 1500
+        let whole: Vec<f32> = []
+        c.read(mut s, 0, 1510, mut whole)?
+        assert whole.len() == 1510 * 2
+        // Fades at the seam only; silence past the end.
+        assert whole[0] == 0.5 && whole[250 * 2 + 1] == 0.5 && whole[1499 * 2] == 0.5 && whole[1500 * 2] == 0.0
+        assert whole[499 * 2] < 0.05 && whole[500 * 2] < 0.05 && whole[499 * 2] > 0.0
+        // Any way of slicing gives the same samples.
+        let pieces: Vec<f32> = []
+        for i in 0..(1510 / 10) { c.read(mut s, i * 10, i * 10 + 10, mut pieces)? }
+        assert pieces.len() == whole.len()
+        for i in 0..whole.len() { assert pieces[i] == whole[i] }
+    }
+}
+
+test "files that are no WAV" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("a.wav", std.bytes.of_str("hello"))?
+        assert wav_layout("a.wav")?.is_none()
+        std.sys.Fs.write("b.wav", std.bytes.of_str("RIFF1234WAVEfmt "))?
+        assert wav_layout("b.wav")?.is_none()
+    }
+}
+
+test "timecode is counted" {
+    assert timecode(0, 25, 1, false) == "00:00:00:00"
+    assert timecode(90061, 25, 1, false) == "01:00:02:11"
+    // Drop-frame skips ;00 and ;01 at each minute but the tenth.
+    assert timecode(1799, 30000, 1001, true) == "00:00:59;29"
+    assert timecode(1800, 30000, 1001, true) == "00:01:00;02"
+    assert timecode(17982, 30000, 1001, true) == "00:10:00;00"
+    assert parse_timecode("01:00:00;00", 30000, 1001) is .Some(t) && t.0 == 107892 && t.1
+    assert parse_timecode("", 25, 1).is_none()
+    assert parse_timecode("00:00:00:25", 25, 1).is_none()
+}
+
+test "timecode can be read back" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(2589407)
+    for drop in [true, false] {
+        let text = timecode(n, 30000, 1001, drop)
+        assert parse_timecode(text, 30000, 1001) is .Some(t) && t.0 == n && t.1 == drop
+    }
+    let fast = timecode(n, 60000, 1001, true)
+    assert parse_timecode(fast, 60000, 1001) is .Some(t) && t.0 == n
+}
+
+test "frame rates for editors" {
+    assert editor_rate(2997, 100) == (30000, 1001)
+    assert editor_rate(1234567, 41152) == (30, 1)
+    assert editor_rate(24000, 1001) == (24000, 1001)
+}
+
+priv fn some_clip() -> Clip {
+    Clip {
+        path: "/a b/x & y.mp4", num: 25, den: 1, total: 250, first: 100, drop: false,
+        width: 640, height: 360, sample_rate: 48000,
+    }
+}
+
+test "edit decision list" {
+    let text = edl(some_clip(), [Span { start: 0, end: 50 }, Span { start: 75, end: 100 }])
+    assert text.contains("TITLE: x & y.mp4\nFCM: NON-DROP FRAME\n")
+    assert text.contains("001  AX       AA/V  C        00:00:04:00 00:00:06:00 01:00:00:00 01:00:02:00\n")
+    assert text.contains("002  AX       AA/V  C        00:00:07:00 00:00:08:00 01:00:02:00 01:00:03:00\n")
+}
+
+test "Final Cut XML" {
+    let text = fcpxml(some_clip(), [Span { start: 0, end: 50 }, Span { start: 75, end: 100 }])
+    assert text.contains("src=\"file:///a%20b/x%20%26%20y.mp4\"")
+    assert text.contains("name=\"x &amp; y.mp4\" offset=\"50/25s\" start=\"175/25s\" duration=\"25/25s\"")
+    assert text.contains("<sequence format=\"r1\" duration=\"75/25s\"")
+}
+
+test "versions and progress of FFmpeg" {
+    assert major_version("ffmpeg version 6.1.1-3ubuntu5 Copyright") == .Some(6)
+    assert major_version("ffmpeg version n7.1 Copyright") == .Some(7)
+    assert major_version("ffmpeg version 9.1 Copyright") == .Some(9)
+    assert major_version("ffmpeg version N-118000-gabc Copyright").is_none()
+    assert progress_seconds("frame=1\nout_time_us=1500000\nprogress=continue\n") == .Some(1.5)
+    assert progress_seconds("out_time_us=N/A\n").is_none()
 }
 
 test "probe output" {
-    let m = parse_probe("{\"streams\":[{\"codec_type\":\"video\",\"avg_frame_rate\":\"30000/1001\",\"duration\":\"12.5\",\"color_transfer\":\"arib-std-b67\",\"disposition\":{\"attached_pic\":0}},{\"codec_type\":\"audio\",\"avg_frame_rate\":\"0/0\"}],\"format\":{\"duration\":\"12.6\"}}")?
+    let m = parse_probe("{\"streams\":[{\"codec_type\":\"video\",\"avg_frame_rate\":\"30000/1001\",\"width\":1920,\"height\":1080,\"duration\":\"12.5\",\"color_transfer\":\"arib-std-b67\",\"disposition\":{\"attached_pic\":0}},{\"codec_type\":\"audio\",\"avg_frame_rate\":\"0/0\"}],\"format\":{\"duration\":\"12.6\",\"tags\":{\"timecode\":\"00:01:00;02\"}}}")?
     assert m.num == 30000 && m.den == 1001 && m.video_seconds == 12.5 && m.hdr && m.has_audio
+    assert m.width == 1920 && m.height == 1080 && m.first == 1800 && m.drop && m.seconds == 12.6
     let song = parse_probe("{\"streams\":[{\"codec_type\":\"audio\"},{\"codec_type\":\"video\",\"avg_frame_rate\":\"0/0\",\"disposition\":{\"attached_pic\":1}}]}")?
     assert !song.has_video() && song.has_audio
 }
 
 test "names of results" {
-    assert default_output("a/talk.mp4") == "a/talk-snipsilence.mp4"
-    assert default_output("a.b/talk") == "a.b/talk-snipsilence"
-    assert default_output(".hidden") == ".hidden-snipsilence"
+    assert default_output("a/talk.mp4", .None) == "a/talk-snipsilence.mp4"
+    assert default_output("a.b/talk", .None) == "a.b/talk-snipsilence"
+    assert default_output(".hidden", .None) == ".hidden-snipsilence"
+    assert default_output("a/talk.mp4", .Some(.Edl)) == "a/talk-snipsilence.edl"
 }
 
 test "options" {
@@ -100,7 +288,11 @@ test "options" {
     assert s.pause == 0.8 && s.loudness.is_none() && s.output == "y.wav"
     assert (try { parse_args(["--pause", "soon", "x.wav"])? }).is_err()
     assert (try { parse_args(["--threshold", "nan", "x.wav"])? }).is_err()
-    assert (try { parse_args(["a.wav", "b.wav"])? }).is_err()
+    let many = parse_args(["a.wav", "--shorten", "0.4", "--fast", "--export", "edl", "--", "-b.wav"])?
+    assert many.inputs.len() == 2 && many.inputs[1] == "-b.wav" && many.fast && many.list == .Some(.Edl)
+    assert many.keep == 0.2 && many.pause == 0.5
+    assert (try { parse_args(["--shorten", "0.4", "--keep", "0.1", "a.wav"])? }).is_err()
+    assert (try { parse_args(["--export", "avi", "a.wav"])? }).is_err()
     assert (try { parse_args(["--pause"])? }).is_err()
     assert (try { parse_args([])? }).is_err()
 }
