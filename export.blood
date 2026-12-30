@@ -1,0 +1,159 @@
+/// Cut lists for video editors.
+namespace snipsilence
+
+@derive(Copy, Eq, Show)
+pub enum ListKind { Edl, Fcpxml }
+
+/// What a cut list says about the recording.
+pub struct Clip {
+    /// Absolute path.
+    pub path: str,
+    /// Frames per second as a fraction.
+    pub num: u64,
+    pub den: u64,
+    /// Length in frames.
+    pub total: u64,
+    /// The frame number that the camera gave the first frame.
+    pub first: u64,
+    /// Whether the camera counts in drop-frame timecode.
+    pub drop: bool,
+    /// 0 without video.
+    pub width: u64,
+    pub height: u64,
+    pub sample_rate: u32,
+}
+
+/// The nearest frame rate that editors know, for `num/den` frames per second.
+pub fn editor_rate(num: u64, den: u64) -> (u64, u64) {
+    let rate = num.to_f64() / den.to_f64()
+    let known: Vec<(u64, u64)> = [
+        (24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (48, 1), (50, 1), (60000, 1001), (60, 1),
+        (100, 1), (120000, 1001), (120, 1),
+    ]
+    let best = known[0]
+    for k in known {
+        let far = (k.0.to_f64() / k.1.to_f64() - rate).abs()
+        if far < (best.0.to_f64() / best.1.to_f64() - rate).abs() { best = k }
+    }
+    best
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Frame `n` as `hh:mm:ss:ff`, or `hh:mm:ss;ff` in drop-frame timecode.
+pub fn timecode(n: u64, num: u64, den: u64, drop: bool) -> str {
+    let fps = (num + den / 2) / den
+    let at = n
+    if drop {
+        // Every minute but each tenth skips the first numbers, 2 of them at 30 fps.
+        let skip = fps / 15
+        let minute = fps * 60 - skip
+        let ten = minute * 10 + skip
+        let rest = n % ten
+        at += n / ten * 9 * skip
+        if rest >= fps * 60 { at += (rest - skip) / minute * skip }
+    }
+    let s = at / fps
+    let mark = if drop { ";" } else { ":" }
+    "${two(s / 3600 % 24)}:${two(s / 60 % 60)}:${two(s % 60)}$mark${two(at % fps)}"
+}
+
+/// Reads a camera's timecode: the frame number, and whether it is drop-frame.
+pub fn parse_timecode(text: str, num: u64, den: u64) -> Option<(u64, bool)> {
+    let drop = text.contains(";")
+    let parts = text.replace(";", ":").split(":")
+    if parts.len() != 4 { return .None }
+    let n: Vec<u64> = []
+    for p in parts { n.push(std.num.parse_u64(p) ?? 1000) }
+    let fps = (num + den / 2) / den
+    if n[0] > 23 || n[1] > 59 || n[2] > 59 || n[3] >= fps { return .None }
+    let minutes = n[0] * 60 + n[1]
+    let at = (minutes * 60 + n[2]) * fps + n[3]
+    if drop {
+        let skipped = fps / 15 * (minutes - minutes / 10)
+        if skipped > at { return .None }
+        at -= skipped
+    }
+    .Some((at, drop))
+}
+
+priv fn base_name(path: str) -> str { std.path.file_name(path) ?? "recording" }
+
+/// A CMX 3600 edit decision list. The result starts at one hour, as is usual.
+pub fn edl(c: Clip, spans: Vec<Span>) -> str {
+    let name = base_name(c.path).replace("\n", " ").replace("\r", " ")
+    let out = "TITLE: $name\nFCM: ${if c.drop { "DROP FRAME" } else { "NON-DROP FRAME" }}\n\n"
+    let track = if c.width > 0 { "AA/V " } else { "AA   " }
+    let at = (parse_timecode(if c.drop { "01:00:00;00" } else { "01:00:00:00" }, c.num, c.den) ?? (0, false)).0
+    let event: u64 = 0
+    for s in spans {
+        event += 1
+        let number = if event < 100 { "0${two(event)}" } else { "$event" }
+        let end = at + s.len()
+        out.push("$number  AX       $track C        ")
+        out.push("${timecode(c.first + s.start, c.num, c.den, c.drop)} ${timecode(c.first + s.end, c.num, c.den, c.drop)} ")
+        out.push("${timecode(at, c.num, c.den, c.drop)} ${timecode(end, c.num, c.den, c.drop)}\n")
+        out.push("* FROM CLIP NAME: $name\n")
+        at = end
+    }
+    out
+}
+
+priv fn xml(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        match b {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push_byte(if b < 32 { ' ' } else { b }),
+        }
+    }
+    out.to_str() ?? "recording"
+}
+
+priv fn file_url(path: str) -> str {
+    let hex = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    out.push_str("file://")
+    for b in std.bytes.of_str(path) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '/' || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b / 16).to_u64()])
+            out.push_byte(hex[(b % 16).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The time of a frame in seconds, as a fraction.
+priv fn time(c: Clip, frame: u64) -> str { if frame == 0 { "0s" } else { "${frame * c.den}/${c.num}s" } }
+
+/// Final Cut Pro XML, which DaVinci Resolve reads too.
+pub fn fcpxml(c: Clip, spans: Vec<Span>) -> str {
+    let name = xml(base_name(c.path))
+    let video = c.width > 0
+    let length: u64 = 0
+    for s in spans { length += s.len() }
+    let size = if video { " width=\"${c.width}\" height=\"${c.height}\"" } else { " width=\"1920\" height=\"1080\"" }
+    let kind = if video { "hasVideo=\"1\" format=\"r1\" videoSources=\"1\" " } else { "" }
+    let tc = if c.drop { "DF" } else { "NDF" }
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n<fcpxml version=\"1.9\">\n  <resources>\n"
+    out.push("    <format id=\"r1\" frameDuration=\"${c.den}/${c.num}s\"$size/>\n")
+    out.push("    <asset id=\"r2\" name=\"$name\" start=\"${time(c, c.first)}\" duration=\"${time(c, c.total)}\" $kind")
+    out.push("hasAudio=\"1\" audioSources=\"1\" audioChannels=\"2\" audioRate=\"${c.sample_rate}\">\n")
+    out.push("      <media-rep kind=\"original-media\" src=\"${file_url(c.path)}\"/>\n    </asset>\n  </resources>\n")
+    out.push("  <library>\n    <event name=\"snipsilence\">\n      <project name=\"$name\">\n")
+    out.push("        <sequence format=\"r1\" duration=\"${time(c, length)}\" tcStart=\"0s\" tcFormat=\"$tc\">\n          <spine>\n")
+    let at: u64 = 0
+    for s in spans {
+        out.push("            <asset-clip ref=\"r2\" name=\"$name\" offset=\"${time(c, at)}\" ")
+        out.push("start=\"${time(c, c.first + s.start)}\" duration=\"${time(c, s.len())}\" tcFormat=\"$tc\"/>\n")
+        at += s.len()
+    }
+    out.push("          </spine>\n        </sequence>\n      </project>\n    </event>\n  </library>\n</fcpxml>\n")
+    out
+}
